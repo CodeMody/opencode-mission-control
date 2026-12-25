@@ -24,6 +24,18 @@ independent.
 The plugin is display-only: it never sends prompts, proxies chat requests, or
 changes model/server configuration. It only reads status.
 
+## Screenshots
+
+The dashboard on the new-session (draft) screen — four tiles for server, model,
+workspace, and activity:
+
+![Mission Control dashboard](docs/images/mission-control-dashboard.png)
+
+The session bar in an active session — the Tasks box and server status above
+the composer:
+
+![Mission Control session bar](docs/images/mission-control-session-bar.png)
+
 ## What it shows
 
 ### Dashboard (draft and Home routes)
@@ -261,6 +273,9 @@ opencode-mission-control/
 ├── README.md      # this file
 ├── LICENSE        # MITNC-1.1 license text (MIT + No Capture)
 ├── docs/
+│   ├── images/
+│   │   ├── mission-control-dashboard.png
+│   │   └── mission-control-session-bar.png
 │   └── SECURITY.md
 └── tests/
     └── mission-control-telemetry.test.cjs
