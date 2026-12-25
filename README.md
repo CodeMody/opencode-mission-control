@@ -1,5 +1,7 @@
 # opencode-mission-control
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 Mission Control is an OpenCode GUI plugin that adds a compact dashboard to the
 new-session (draft) screen and Home, and a compact status bar to active
 sessions. It reports the status of a generic OpenAI-compatible server, the
@@ -231,6 +233,7 @@ opencode-mission-control/
 ├── plugin.toml    # plugin manifest: id, version, contract, capabilities, stores
 ├── package.json   # package metadata; exports ./gui-experimental → plugin.toml
 ├── README.md      # this file
+├── LICENSE        # MITNC-1.1 license text (MIT + No Capture)
 ├── docs/
 │   └── SECURITY.md
 └── tests/
@@ -274,6 +277,15 @@ The `opencode-` prefix makes the repository obvious.
 - **Topics:** `opencode`, `opencode-plugin`, `gui-plugin`, `mission-control`,
   `openai-compatible`, `dashboard`, `telemetry`, `dotenv`, `local-ai`,
   `developer-tools`
+
+## License
+
+This project is licensed under the **MIT + No Capture License (MITNC-1.1)** —
+see [LICENSE](LICENSE). MITNC-1.1 is a **source-available** license, not the
+standard MIT license and not OSI-approved open source: it grants MIT-style
+rights to use, copy, modify, merge, publish, distribute, sublicense, and sell,
+while reserving all text-and-data-mining rights against certain AI labs.
+Upstream: [the-shop/mitnc](https://github.com/the-shop/mitnc).
 
 ## Security
 
