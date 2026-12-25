@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+
+# Build / coverage output
+dist/
+coverage/
+*.tgz
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+
+# Environment / secret files (keep the example)
+.env
+.env.*
+!.env.example
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+
+# Editor artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Temporary files
+*.tmp
+*.bak
+tmp/
