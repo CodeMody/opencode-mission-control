@@ -56,12 +56,13 @@ dependencies; `init.js` is loaded directly by the OpenCode host.
 
 ### Install from this repository (local)
 
-Copy the repository folder into OpenCode's plugin directory. The example
-installs it under the OpenCode plugin id (`mission-control`), which is
-independent of the repository folder name (`opencode-mission-control`):
+Copy the repository folder into OpenCode's plugin directory. The repository
+folder and the installed folder can both be named `opencode-mission-control`.
+The OpenCode plugin id stays `mission-control` (it comes from `plugin.toml`)
+regardless of the folder name:
 
 ```sh
-cp -r /path/to/opencode-mission-control ~/.config/opencode/plugins/mission-control
+cp -r /path/to/opencode-mission-control ~/.config/opencode/plugins/opencode-mission-control
 ```
 
 OpenCode discovers the plugin from that directory. Verify with:
@@ -69,7 +70,7 @@ OpenCode discovers the plugin from that directory. Verify with:
 ```sh
 opencode plugin list
 # ID               VERSION  SOURCE
-# mission-control  local    /home/<you>/.config/opencode/plugins/mission-control
+# mission-control  local    /home/<you>/.config/opencode/plugins/opencode-mission-control
 ```
 
 Restart OpenCode (or start a new session) if the plugin does not appear.
@@ -255,12 +256,11 @@ a failing assertion exits with a non-zero status.
 
 ## GitHub repository
 
-The project is intended to be published on GitHub as **opencode-mission-control**
-(the `opencode-` prefix makes the repository obvious). No GitHub repository has
-been created or published from this folder yet; the metadata below is the
-recommended setup for when it is.
+This repository is published on GitHub as
+**[CodeMody/opencode-mission-control](https://github.com/CodeMody/opencode-mission-control)**.
+The `opencode-` prefix makes the repository obvious.
 
-- **Repository name:** `opencode-mission-control`
+- **Repository:** [github.com/CodeMody/opencode-mission-control](https://github.com/CodeMody/opencode-mission-control)
 - **About (short):** OpenCode GUI plugin: a dashboard for OpenAI-compatible
   server status, the active model and agent, workspace git state, and 7-day
   activity.
