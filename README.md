@@ -41,15 +41,41 @@ button:
 Workspace and activity data come from the local OpenCode server
 (`/api/vcs`, `/api/vcs/status`, `/api/experimental/session/stats`).
 
-### Session bar (active sessions)
+### Session bar and Tasks box
 
-- **Tasks box** (left, expandable; state persisted in the `tasks` store): the
-  main session's task checklist (✓ done, ● in progress, ○ pending) parsed from
-  `todowrite`-style tool events, planned steps, running subagents (with token
-  usage and cost), and the most recent active tool.
-- **Status** (right): the server status line plus settings and refresh buttons.
+In an active session, Mission Control draws a compact status bar directly
+above the composer (its `composer.before` slot). On the draft/new-session
+route that bar is replaced by the full dashboard described above.
+
+**The Tasks box is drawn by Mission Control itself** — not by "Subagents
+Inspector" or any other plugin. If you are looking for the task checklist or
+the running-subagents panel, it is part of this plugin.
+
+The bar is a single row with two panels of equal height:
+
+- **Tasks box (left).** Contains the main session's task checklist (✓ done,
+  ● in progress, ○ pending) parsed from `todowrite`-style tool events, plus
+  planned steps, the running subagents (with token usage and cost), and the
+  most recent active tool. Its header shows a checklist icon, the label
+  **Tasks**, a `done/total` count badge, and a chevron.
+  - *Expand/collapse:* click the header to toggle. Collapsed, it shows a
+    one-line summary such as `3/5 tasks · 2 subagents running` (or `No tasks
+    yet`); expanded, it shows the full checklist and one row per running
+    subagent.
+  - The open/closed state and the selected subagent are persisted in the
+    plugin's `tasks` store (`{ expanded, selected }`), so they survive
+    re-renders.
+- **Server status (right).** The server status line (see [Server
+  status](#server-status)) plus the settings and refresh buttons; clicking the
+  panel re-checks the server.
 
 Session task data is cached and refreshed at most every 4 seconds.
+
+> **About a detached "2 subagents" chip:** Mission Control shows the running
+> subagent count *inside* the Tasks box — in the collapsed summary and as
+> per-subagent rows — and does not draw a small detached chip near the
+> composer. Such a chip is therefore not rendered by this plugin; it may come
+> from the OpenCode host UI, which Mission Control neither draws nor controls.
 
 ## Installation
 
