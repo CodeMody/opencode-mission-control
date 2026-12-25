@@ -1,0 +1,3025 @@
+// Mission Control: a compact dashboard for the new-session (draft) screen and Home.
+// Shows generic OpenAI-compatible server status, the selected model and agent,
+// workspace git state, and 7-day activity.
+
+const plugin = require("@opencode/plugin");
+const ui = require("@opencode/ui");
+
+const DEFAULT_SERVER_URL = "http://127.0.0.1:8080/v1";
+const SETTINGS_STORE = "server";
+const SETTINGS_DIALOG_ID = "server-settings";
+const STATS_PATH = "/api/experimental/session/stats?tools=none";
+const POLL_ACTIVE_SECONDS = 15;
+const POLL_IDLE_SECONDS = 45;
+const TICK_ACTIVE_SECONDS = 30;
+const TICK_IDLE_SECONDS = 60;
+const PICKER_SETTLE_SECONDS = 0.15;
+const SERVER_TIMEOUT_SECONDS = 2;
+const SERVER_DEADLINE_SECONDS = 4.5;
+const WEEK_DAYS = 7;
+const DAY_MS = 86400000;
+const BAR_MAX_HEIGHT = 17;
+const ENV_FILE_PROCESS_TIMEOUT_SECONDS = 5;
+const ENV_FILE_MAX_CHARS = 1024 * 1024;
+
+const ROOT = Object.freeze({ w: "full", gap: 9, role: "region", label: "Mission Control" });
+const HEADER = Object.freeze({ w: "full", align: "center", justify: "between", gap: 10 });
+const HEADER_LEFT = Object.freeze({ align: "center", gap: 8, shrink: true });
+const HEADER_RIGHT = Object.freeze({ align: "center", gap: 8, shrink: true });
+const ICON_CHIP = Object.freeze({
+    w: 24,
+    h: 24,
+    radius: 7,
+    fill: "accent-subtle",
+    align: "center",
+    justify: "center",
+    shrink: false,
+});
+const TITLE_STYLE = Object.freeze({ size: 13, weight: "semibold", color: "text-strong", noWrap: true });
+const GREETING_STYLE = Object.freeze({
+    size: 12,
+    color: "text-weak",
+    noWrap: true,
+    truncate: true,
+    shrink: true,
+});
+const CLOCK_STYLE = Object.freeze({
+    size: 11.5,
+    color: "text-muted",
+    noWrap: true,
+    tabular: true,
+    shrink: true,
+});
+const TILES = Object.freeze({ w: "full", gap: 8, wrap: true });
+const TILE = Object.freeze({
+    grow: 1,
+    minW: 158,
+    fill: "surface-1",
+    border: "border-weak",
+    radius: 10,
+    pad: 11,
+    gap: 5,
+});
+const TILE_HEAD = Object.freeze({ w: "full", align: "center", justify: "between", gap: 6 });
+const LABEL_STYLE = Object.freeze({
+    size: 10.5,
+    weight: "semibold",
+    color: "text-muted",
+    tracking: 0.7,
+    noWrap: true,
+    truncate: true,
+    shrink: true,
+});
+const MAIN_STYLE = Object.freeze({
+    size: 15,
+    weight: "semibold",
+    color: "text-strong",
+    noWrap: true,
+    truncate: true,
+});
+const MAIN_QUIET_STYLE = Object.freeze({
+    size: 15,
+    weight: "semibold",
+    color: "text-weak",
+    noWrap: true,
+    truncate: true,
+});
+const SUB_STYLE = Object.freeze({
+    size: 11.5,
+    color: "text-weak",
+    noWrap: true,
+    truncate: true,
+});
+const DETAIL_STYLE = Object.freeze({
+    size: 11,
+    color: "text-muted",
+    wrap: true,
+});
+const SESSION_MAIN_STYLE = Object.freeze({
+    size: 13,
+    weight: "semibold",
+    color: "text-strong",
+    noWrap: true,
+    truncate: true,
+});
+const SESSION_QUIET_STYLE = Object.freeze({
+    size: 13,
+    weight: "semibold",
+    color: "text-weak",
+    noWrap: true,
+    truncate: true,
+});
+const BADGE_GROUP = Object.freeze({ align: "center", gap: 4, shrink: false });
+const BARS_STYLE = Object.freeze({ w: "full", h: 20, gap: 3, align: "end" });
+const BAR_STYLE = Object.freeze({ grow: 1, minW: 3, radius: 2, fill: "accent" });
+const DOT_STYLE = Object.freeze({ w: 8, h: 8, radius: 4, shrink: false });
+const SMALL_ICON = Object.freeze({ size: 12, color: "icon-weak" });
+const DIALOG_ROOT = Object.freeze({ w: "full" });
+const DIALOG_DIVIDER = Object.freeze({ w: "full", h: 1, opacity: 0.5, fill: "border-strong" });
+const DIALOG_BODY = Object.freeze({ w: "full", px: 16, pt: 16, pb: 8, gap: 16 });
+const DIALOG_FOOTER = Object.freeze({ w: "full", pad: 16, gap: 8 });
+const FIELD_GROUP = Object.freeze({ w: "full", gap: 6 });
+const FIELD_LABEL = Object.freeze({ size: 12.5, weight: "semibold", color: "text-strong" });
+const FIELD_HINT = Object.freeze({ size: 11.5, color: "text-weak", wrap: true });
+const FIELD_ERROR = Object.freeze({ size: 11.5, color: "status-danger", wrap: true });
+
+function isRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function textOf(value) {
+    return typeof value === "string" ? value : "";
+}
+
+function finite(value) {
+    if (typeof value === "number") {
+        return Number.isFinite(value) ? value : null;
+    }
+    if (typeof value === "string" && value !== "") {
+        const n = Number(value);
+        return Number.isFinite(n) ? n : null;
+    }
+    return null;
+}
+
+function clamp(value, lo, hi) {
+    if (value < lo) return lo;
+    if (value > hi) return hi;
+    return value;
+}
+
+function merge(base, extra) {
+    const out = {};
+    for (const key in base) out[key] = base[key];
+    if (extra) {
+        for (const key in extra) out[key] = extra[key];
+    }
+    return out;
+}
+
+function pad2(n) {
+    return n < 10 ? "0" + String(n) : String(n);
+}
+
+function trimNumber(n) {
+    return String(Math.round(n * 10) / 10);
+}
+
+function compactTokens(n) {
+    const value = finite(n);
+    if (value === null || value <= 0) return "";
+    if (value >= 1000000000) return trimNumber(value / 1000000000) + "B";
+    if (value >= 1000000) {
+        const m = value / 1000000;
+        if (Math.abs(m - Math.round(m)) < 0.05) return String(Math.round(m)) + "M";
+        return trimNumber(m) + "M";
+    }
+    if (value >= 1000) return String(Math.round(value / 1000)) + "K";
+    return String(Math.round(value));
+}
+
+function fmtMoney(value) {
+    const n = finite(value);
+    if (n === null || n <= 0) return "";
+    if (n >= 1000) return "$" + String(Math.round(n));
+    if (n >= 0.005) return "$" + n.toFixed(2);
+    return "<$0.01";
+}
+
+function fmtDuration(seconds) {
+    const value = finite(seconds);
+    if (value === null || value < 0) return "";
+    const s = Math.round(value);
+    if (s < 60) return s + "s";
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + "m";
+    const h = Math.floor(m / 60);
+    if (h < 24) return m % 60 > 0 ? h + "h " + String(m % 60) + "m" : h + "h";
+    const d = Math.floor(h / 24);
+    return h % 24 > 0 ? d + "d " + String(h % 24) + "h" : d + "d";
+}
+
+function fmtAge(seconds) {
+    const value = finite(seconds);
+    if (value === null || value < 0) return "";
+    if (value < 45) return "just now";
+    if (value < 3600) return Math.round(value / 60) + "m ago";
+    if (value < 86400) {
+        const h = Math.round(value / 3600);
+        return h + (h === 1 ? " hour ago" : " hours ago");
+    }
+    const d = Math.round(value / 86400);
+    return d + (d === 1 ? " day ago" : " days ago");
+}
+
+function fmtGb(mib) {
+    const value = finite(mib);
+    if (value === null) return "";
+    return trimNumber(value / 1024) + " GB";
+}
+
+function basename(path) {
+    if (typeof path !== "string" || path === "") return "";
+    let end = path.length;
+    while (end > 1 && (path[end - 1] === "/" || path[end - 1] === "\\")) end -= 1;
+    const trimmed = path.slice(0, end);
+    let cut = -1;
+    for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+        const ch = trimmed[i];
+        if (ch === "/" || ch === "\\") {
+            cut = i;
+            break;
+        }
+    }
+    const base = cut >= 0 ? trimmed.slice(cut + 1) : trimmed;
+    return base !== "" ? base : trimmed;
+}
+
+function plural(count, singular, many) {
+    return count === 1 ? singular : many;
+}
+
+function messageOf(err) {
+    if (!err) return "Unknown error";
+    if (typeof err === "string") return err;
+    if (typeof err.message === "string" && err.message !== "") return err.message;
+    return String(err);
+}
+
+function normalizeBaseUrl(raw) {
+    let value = textOf(raw).trim();
+    if (value === "") return "";
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value)) value = "http://" + value;
+    value = value.replace(/\/+$/, "");
+    return value.replace(/\/chat\/completions$/i, "");
+}
+
+// True when an http(s) URL authority carries userinfo (user[:password]@host).
+function urlHasUserinfo(raw) {
+    const normalized = normalizeBaseUrl(raw);
+    if (normalized === "") return false;
+    const match = /^https?:\/\/([^\/?#\s]*)/i.exec(normalized);
+    return match !== null && match[1].indexOf("@") >= 0;
+}
+
+// Parses an OpenAI-compatible base URL. An empty path is treated as /v1 for /models probing.
+// URLs with userinfo (user[:password]@host) are rejected: credentials must never be
+// persisted, probed, or shown in status help.
+function parseServerUrl(raw) {
+    const normalized = normalizeBaseUrl(raw);
+    if (normalized === "") return null;
+    const match = /^(https?):\/\/([^\/?#\s]+)([^?#\s]*)$/i.exec(normalized);
+    if (!match) return null;
+    const scheme = match[1].toLowerCase();
+    const authority = match[2];
+    if (authority.indexOf("@") >= 0) return null;
+    const displayHost = authority;
+    let path = match[3] || "";
+    while (path.length > 1 && path.charAt(path.length - 1) === "/") path = path.slice(0, -1);
+    path = path.replace(/\/chat\/completions$/i, "");
+    if (path === "/") path = "";
+    const base = scheme + "://" + authority + path;
+    const origin = scheme + "://" + authority;
+    const apiRoot = path === "" || path === "/" ? base + "/v1" : base;
+    const modelsUrl = /\/models$/i.test(apiRoot) ? apiRoot : apiRoot + "/models";
+    return {
+        raw: normalized,
+        base: base,
+        host: displayHost,
+        origin: origin,
+        apiUrl: apiRoot,
+        modelsUrl: modelsUrl,
+        healthUrl: origin + "/health",
+        statusUrl: origin + "/v1/status",
+        metricsUrl: origin + "/metrics",
+    };
+}
+
+function serverUrlError(raw) {
+    const text = textOf(raw).trim();
+    if (text === "") return "Enter the server URL, for example http://127.0.0.1:8080/v1";
+    if (/\s/.test(text)) return "The URL cannot contain spaces";
+    if (urlHasUserinfo(text)) return "The server URL cannot contain a username or password";
+    if (parseServerUrl(text) === null) {
+        return "Use an http:// or https:// URL, for example http://127.0.0.1:8080/v1";
+    }
+    return "";
+}
+
+function envKeyError(raw) {
+    const text = textOf(raw).trim();
+    if (text === "") return "";
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(text)) return "Use a variable name such as API_KEY";
+    return "";
+}
+
+// Reads a variable from a dotenv-style file without executing or expanding its contents.
+function parseEnvFile(text, variableName) {
+    const wanted = textOf(variableName).trim();
+    if (wanted === "") return "";
+    const lines = String(text || "").split(/\r?\n/);
+    let found = null;
+    for (let i = 0; i < lines.length; i += 1) {
+        let line = lines[i].trim();
+        if (line === "" || line.charAt(0) === "#") continue;
+        if (line.indexOf("export ") === 0) line = line.slice(7).trim();
+        const match = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+        if (!match || match[1] !== wanted) continue;
+        let value = match[2].trim();
+        if (value.length >= 2) {
+            const first = value.charAt(0);
+            const last = value.charAt(value.length - 1);
+            if ((first === "\"" && last === "\"") || (first === "'" && last === "'")) {
+                value = value.slice(1, -1);
+            } else {
+                value = value.replace(/\s+#.*$/, "").trim();
+            }
+        }
+        found = value;
+    }
+    return found === null ? "" : found;
+}
+
+module.exports = plugin.defineWindow((ctx) => {
+    const App = ctx.GetService("App");
+    const Composer = ctx.GetService("Composer");
+    const Dialog = ctx.GetService("Dialog");
+    const Http = ctx.GetService("Http");
+    const I18n = ctx.GetService("I18n");
+    const Models = ctx.GetService("Models");
+    const Sessions = ctx.GetService("Sessions");
+    const Server = ctx.GetService("Server");
+    const Store = ctx.GetService("Store");
+    const System = ctx.GetService("System");
+    const Theme = ctx.GetService("Theme");
+    const Toast = ctx.GetService("Toast");
+    const Workspace = ctx.GetService("Workspace");
+
+    const changed = ctx.CreateSignal();
+    const dialogChanged = ctx.CreateSignal();
+    const tick = ctx.CreateSignal();
+
+    const urlEditor = ctx.CreateEditor(DEFAULT_SERVER_URL);
+    const apiKeyEditor = ctx.CreateEditor("");
+    const envFileEditor = ctx.CreateEditor("");
+    const envKeyEditor = ctx.CreateEditor("API_KEY");
+    const tasksStore = Store.Value("tasks", { expanded: false, selected: "" });
+    const serverStore = Store.Value(SETTINGS_STORE, {
+        url: DEFAULT_SERVER_URL,
+        apiKey: "",
+        envFile: "",
+        envKey: "API_KEY",
+    });
+
+    let disposed = false;
+    let health = { key: "checking", state: "checking" };
+    let healthInFlight = false;
+    let healthAttempt = 0;
+    let healthDeadline = null;
+    let healthTimer = null;
+    let tickTimer = null;
+    let pickerTimer = null;
+    let lastCheckedAt = 0;
+
+    function fmtNumber(value, format) {
+        const n = finite(value);
+        if (n === null) return "";
+        try {
+            return I18n.Number(n, format);
+        } catch (err) {
+            return String(Math.round(n));
+        }
+    }
+
+    function fmtDate(ms, style) {
+        try {
+            return I18n.Date(ms, style);
+        } catch (err) {
+            return "";
+        }
+    }
+
+    function localeId() {
+        try {
+            const info = I18n.Locale();
+            return info && typeof info.id === "string" ? info.id : "";
+        } catch (err) {
+            return "";
+        }
+    }
+
+    function themeId() {
+        try {
+            const info = Theme.Current();
+            return info && typeof info.id === "string" ? info.id : "";
+        } catch (err) {
+            return "";
+        }
+    }
+
+    function isDashboardRoute() {
+        try {
+            const route = App.Route();
+            const kind = route && typeof route.kind === "string" ? route.kind : "";
+            return kind === "draft" || kind === "home" || kind === "session";
+        } catch (err) {
+            return false;
+        }
+    }
+
+    function pollSeconds() {
+        return isDashboardRoute() ? POLL_ACTIVE_SECONDS : POLL_IDLE_SECONDS;
+    }
+
+    function tickSeconds() {
+        return isDashboardRoute() ? TICK_ACTIVE_SECONDS : TICK_IDLE_SECONDS;
+    }
+
+    // ---- OpenAI-compatible server health ---------------------------------------
+
+    function readSettings() {
+        let raw = null;
+        try {
+            raw = serverStore.Get();
+        } catch (err) {
+            raw = null;
+        }
+        const obj = isRecord(raw) ? raw : {};
+        const url = textOf(obj.url).trim() !== "" ? textOf(obj.url) : DEFAULT_SERVER_URL;
+        const apiKey = typeof obj.apiKey === "string" ? obj.apiKey : "";
+        const envFile = typeof obj.envFile === "string" ? obj.envFile : "";
+        const envKey = textOf(obj.envKey).trim() !== "" ? textOf(obj.envKey) : "API_KEY";
+        return { url: url, apiKey: apiKey, envFile: envFile, envKey: envKey };
+    }
+
+    function syncEditors() {
+        const s = readSettings();
+        if (urlEditor.Text() !== s.url) urlEditor.SetText(s.url);
+        if (apiKeyEditor.Text() !== s.apiKey) apiKeyEditor.SetText(s.apiKey);
+        if (envFileEditor.Text() !== s.envFile) envFileEditor.SetText(s.envFile);
+        if (envKeyEditor.Text() !== s.envKey) envKeyEditor.SetText(s.envKey);
+    }
+
+    function openSettingsDialog() {
+        if (disposed) return;
+        syncEditors();
+        dialogChanged.Fire();
+        try {
+            Dialog.Open(SETTINGS_DIALOG_ID);
+        } catch (err) {
+            Toast.Error("Mission Control", messageOf(err));
+        }
+    }
+
+    function saveSettings() {
+        const rawUrl = urlEditor.Text();
+        const rawEnvKey = envKeyEditor.Text();
+        const envFile = envFileEditor.Text().trim();
+        const keyError = envFile !== "" ? envKeyError(rawEnvKey) : "";
+        if (serverUrlError(rawUrl) !== "" || keyError !== "") {
+            dialogChanged.Fire();
+            return false;
+        }
+        const next = {
+            url: normalizeBaseUrl(rawUrl),
+            apiKey: apiKeyEditor.Text().trim(),
+            envFile: envFile,
+            envKey: rawEnvKey.trim() !== "" ? rawEnvKey.trim() : "API_KEY",
+        };
+        const previous = readSettings();
+        const same =
+            previous.url === next.url &&
+            previous.apiKey === next.apiKey &&
+            previous.envFile === next.envFile &&
+            previous.envKey === next.envKey;
+        try {
+            Dialog.Close();
+        } catch (err) {
+            // The dialog may already be closed.
+        }
+        try {
+            serverStore.Set(next);
+        } catch (err) {
+            Toast.Error("Could not save settings", messageOf(err));
+            return false;
+        }
+        const endpoint = parseServerUrl(next.url);
+        Toast.Success("Server settings saved", endpoint ? endpoint.host : next.url);
+        if (same) requestHealth();
+        return true;
+    }
+
+    function trySaveSettingsFromEditor() {
+        try {
+            if (!Dialog.IsOpen(SETTINGS_DIALOG_ID)) return;
+        } catch (err) {
+            return;
+        }
+        saveSettings();
+    }
+
+    // True when the committed presentation already shows an online server.
+    function isOnlineHealth() {
+        return isRecord(health) && health.state === "online";
+    }
+
+    function setHealth(next) {
+        if (disposed) return;
+        const key = JSON.stringify(next);
+        // Commit a snapshot, never the caller's object. The in-flight probe
+        // result is mutated in place by the optional telemetry enrichment;
+        // if health aliased it, the enrichment would silently change the
+        // committed presentation without a redraw, and the key comparison
+        // below would compare health against its own mutation (health.key
+        // was just updated), swallowing the enriched commit entirely.
+        const snapshot = merge(next, { key: key });
+        if (health.key === key) return;
+        health = snapshot;
+        changed.Fire();
+    }
+
+    function parseJsonBody(res) {
+        if (!res) return null;
+        if (res.json !== undefined && res.json !== null) return res.json;
+        if (typeof res.text === "string" && res.text !== "") {
+            try {
+                return JSON.parse(res.text);
+            } catch (err) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    async function fetchJson(url, headers) {
+        const request = { url: url, method: "GET", timeout: SERVER_TIMEOUT_SECONDS };
+        if (headers) request.headers = headers;
+        try {
+            const res = await Http.FetchAsync(request);
+            if (res && typeof res === "object") return res;
+            return { ok: false, status: 0, headers: {}, text: "" };
+        } catch (err) {
+            return { ok: false, status: 0, headers: {}, text: "", error: messageOf(err) };
+        }
+    }
+
+    function modelDetailSources(item) {
+        const sources = [item];
+        if (!isRecord(item)) return sources;
+        for (const key of Object.keys(item)) {
+            if (isRecord(item[key])) sources.push(item[key]);
+        }
+        return sources;
+    }
+
+    function modelDetailNumber(sources, key) {
+        for (const source of sources) {
+            const value = finite(source[key]);
+            if (value !== null) return value;
+        }
+        return null;
+    }
+
+    function modelDetailText(sources, key) {
+        for (const source of sources) {
+            const value = textOf(source[key]);
+            if (value !== "") return value;
+        }
+        return "";
+    }
+
+    function interpretModels(res) {
+        if (!res || res.status === 0) return { state: "offline" };
+        const data = parseJsonBody(res);
+        if (res.ok) {
+            let list = null;
+            if (isRecord(data) && Array.isArray(data.data)) list = data.data;
+            else if (Array.isArray(data)) list = data;
+            if (list !== null) {
+                const names = [];
+                const details = [];
+                const loaded = [];
+                let modelStatusKnown = false;
+                for (let i = 0; i < list.length; i += 1) {
+                    const item = list[i];
+                    let id = "";
+                    if (isRecord(item)) id = textOf(item.id) || textOf(item.name) || textOf(item.model);
+                    else if (typeof item === "string") id = item;
+                    if (id === "") continue;
+                    names.push(id);
+                    if (!isRecord(item)) continue;
+                    const statusValue =
+                        isRecord(item.status) && typeof item.status.value === "string"
+                            ? item.status.value.toLowerCase()
+                            : typeof item.status === "string"
+                              ? item.status.toLowerCase()
+                              : "";
+                    const stateValue = typeof item.state === "string" ? item.state.toLowerCase() : "";
+                    if (
+                        statusValue !== "" ||
+                        stateValue !== "" ||
+                        typeof item.loaded === "boolean" ||
+                        item.asleep === true
+                    ) {
+                        modelStatusKnown = true;
+                    }
+                    if (statusValue === "loaded" || stateValue === "loaded" || item.loaded === true) {
+                        loaded.push(id);
+                    }
+                    const sources = modelDetailSources(item);
+                    let ctx = modelDetailNumber(sources, "context_length");
+                    if (ctx === null) ctx = modelDetailNumber(sources, "max_context");
+                    if (ctx === null) ctx = modelDetailNumber(sources, "contextLength");
+                    if (ctx === null) ctx = modelDetailNumber(sources, "n_ctx");
+                    const slots = modelDetailNumber(sources, "slots");
+                    const kv = modelDetailText(sources, "kv");
+                    let vision = item.vision === true;
+                    for (const source of sources) {
+                        if (source.video === true || source.vision === true) vision = true;
+                    }
+                    details.push({
+                        id: id,
+                        status: statusValue || stateValue,
+                        ctx: ctx,
+                        slots: slots,
+                        kv: kv,
+                        running: modelDetailNumber(sources, "running"),
+                        queued: modelDetailNumber(sources, "queued"),
+                        parkedMib: modelDetailNumber(sources, "parked_mib"),
+                        asleep: item.asleep === true,
+                        vision: vision,
+                    });
+                }
+                const count = list.length;
+                let summary = "API reachable";
+                if (count === 1) summary = names.length > 0 ? names[0] : "1 model";
+                else if (count > 1) summary = String(count) + " models";
+                const out = {
+                    state: "online",
+                    summary: summary,
+                    modelCount: count,
+                    modelNames: names.slice(0, 8),
+                    probe: "/v1/models",
+                };
+                if (loaded.length > 0) out.loadedNames = loaded.slice(0, 8);
+                if (modelStatusKnown) out.modelStatusKnown = true;
+                if (details.length > 0) out.modelDetails = details.slice(0, 8);
+                return out;
+            }
+            return { state: "invalid", kind: "api", probe: "/v1/models" };
+        }
+        if (res.status === 401 || res.status === 403) return { state: "auth", code: res.status, probe: "/v1/models" };
+        return { state: "error", code: res.status, probe: "/v1/models" };
+    }
+
+    function isHealthPayload(data) {
+        if (!isRecord(data)) return false;
+        if (typeof data.model === "string" || typeof data.loaded === "boolean") return true;
+        if (Array.isArray(data.loaded_models) || finite(data.max_context) !== null) return true;
+        return (
+            data.loading === true ||
+            data.paused === true ||
+            isRecord(data.startup) ||
+            isRecord(data.swap) ||
+            isRecord(data.queue_limits)
+        );
+    }
+
+    function healthExtras(data) {
+        const extras = {};
+        const service = textOf(data && data.service);
+        if (service !== "") extras.service = service;
+        if (data && data.images === true) extras.vision = true;
+        if (data && data.api_key === true) extras.apiKeyRequired = true;
+        if (typeof data.loaded === "boolean") {
+            extras.loaded = data.loaded;
+            extras.modelStatusKnown = true;
+        }
+        if (Array.isArray(data.loaded_models)) {
+            const loaded = [];
+            for (let i = 0; i < data.loaded_models.length; i += 1) {
+                const name = textOf(data.loaded_models[i]);
+                if (name !== "") loaded.push(name);
+            }
+            extras.loadedModels = loaded;
+            extras.modelStatusKnown = true;
+        }
+        if (isRecord(data.queue_limits)) {
+            const queue = {};
+            const max = finite(data.queue_limits.max);
+            const waiting = finite(data.queue_limits.waiting);
+            const timeout = finite(data.queue_limits.timeout_s);
+            if (max !== null) queue.max = max;
+            if (waiting !== null) queue.waiting = waiting;
+            if (timeout !== null) queue.timeout = timeout;
+            if (Object.keys(queue).length > 0) extras.queue = queue;
+        }
+        if (isRecord(data.swap)) {
+            const elapsed = finite(data.swap.elapsed_s);
+            const waiting = finite(data.swap.waiting);
+            if (elapsed !== null) extras.swapElapsed = elapsed;
+            if (waiting !== null) extras.swapWaiting = waiting;
+        }
+        if (isRecord(data.startup) && typeof data.startup.state === "string" && data.startup.state !== "") {
+            extras.startupState = data.startup.state;
+        }
+        if (typeof data.message === "string" && data.message !== "") extras.message = data.message;
+        return extras;
+    }
+
+    function isStatusPayload(data) {
+        if (!isRecord(data)) return false;
+        if (
+            finite(data.uptime_s) !== null ||
+            finite(data.uptime) !== null ||
+            textOf(data.engine) !== "" ||
+            textOf(data.engine_version) !== "" ||
+            textOf(data.engineVersion) !== ""
+        ) return true;
+        return (
+            isRecord(data.concurrency) ||
+            isRecord(data.activity) ||
+            isRecord(data.last_timings) ||
+            isRecord(data.machine) ||
+            isRecord(data.gpu) ||
+            isRecord(data.ram)
+        );
+    }
+
+    function isMetricsPayload(data) {
+        if (!isRecord(data)) return false;
+        if (
+            isRecord(data.live) ||
+            isRecord(data.slots) ||
+            isRecord(data.kv) ||
+            isRecord(data.totals) ||
+            isRecord(data.best) ||
+            textOf(data.state) !== ""
+        ) return true;
+        return false;
+    }
+
+    function applyStatusFields(result, data) {
+        if (!isRecord(result) || !isRecord(data)) return;
+        let uptime = finite(data.uptime_s);
+        if (uptime === null) uptime = finite(data.uptime);
+        if (uptime !== null) result.uptimeSeconds = uptime;
+        let engine = textOf(data.engine) || textOf(data.engine_version) || textOf(data.engineVersion);
+        if (engine === "" && isRecord(data.engine)) engine = textOf(data.engine.version);
+        if (engine !== "") result.engineVersion = engine;
+        const conc = isRecord(data.concurrency) ? data.concurrency : null;
+        if (conc) {
+            const running = finite(conc.running);
+            const queued = finite(conc.queued);
+            const serving = finite(conc.serving);
+            const preempted = finite(conc.preempted);
+            if (running !== null) result.concurrencyRunning = running;
+            if (queued !== null) result.concurrencyQueued = queued;
+            if (serving !== null) result.concurrencyServing = serving;
+            if (preempted !== null) result.concurrencyPreempted = preempted;
+        }
+        const activity = isRecord(data.activity) ? data.activity : null;
+        if (activity) {
+            const requests = finite(activity.requests);
+            const inFlight = finite(activity.in_flight);
+            const lastAt = finite(activity.last_request_at);
+            if (requests !== null) result.activityRequests = requests;
+            if (inFlight !== null) result.activityInFlight = inFlight;
+            if (lastAt !== null) result.lastRequestAt = lastAt;
+        }
+        const timings = isRecord(data.last_timings) ? data.last_timings : isRecord(data.lastTimings) ? data.lastTimings : null;
+        if (timings) {
+            const promptN = finite(timings.prompt_n);
+            const cacheN = finite(timings.cache_n);
+            const predictedN = finite(timings.predicted_n);
+            const promptPerSecond = finite(timings.prompt_per_second);
+            const predictedPerSecond = finite(timings.predicted_per_second);
+            if (promptN !== null || cacheN !== null || predictedN !== null || promptPerSecond !== null || predictedPerSecond !== null) {
+                result.lastTimings = {
+                    promptN: promptN,
+                    cacheN: cacheN,
+                    predictedN: predictedN,
+                    promptPerSecond: promptPerSecond,
+                    predictedPerSecond: predictedPerSecond,
+                };
+            }
+        }
+        const machine = isRecord(data.machine) ? data.machine : {};
+        const gpu = isRecord(machine.gpu) ? machine.gpu : isRecord(data.gpu) ? data.gpu : null;
+        if (gpu) {
+            let usedMib = finite(gpu.used_mib);
+            if (usedMib === null) usedMib = finite(gpu.used_memory_mib);
+            let totalMib = finite(gpu.total_mib);
+            if (totalMib === null) totalMib = finite(gpu.total_memory_mib);
+            result.gpu = {
+                name: textOf(gpu.name) || textOf(gpu.model),
+                utilPct: finite(gpu.util_pct) !== null ? finite(gpu.util_pct) : finite(gpu.utilization_pct),
+                tempC: finite(gpu.temp_c) !== null ? finite(gpu.temp_c) : finite(gpu.temperature_c),
+                powerW: finite(gpu.power_w) !== null ? finite(gpu.power_w) : finite(gpu.power),
+                usedMib: usedMib,
+                totalMib: totalMib,
+            };
+        }
+        const ram = isRecord(machine.ram) ? machine.ram : isRecord(data.ram) ? data.ram : null;
+        if (ram) {
+            let usedGib = finite(ram.used_gib);
+            if (usedGib === null) {
+                const usedMib = finite(ram.used_mib);
+                if (usedMib !== null) usedGib = usedMib / 1024;
+            }
+            let totalGib = finite(ram.total_gib);
+            if (totalGib === null) {
+                const totalMib = finite(ram.total_mib);
+                if (totalMib !== null) totalGib = totalMib / 1024;
+            }
+            result.ram = { usedGib: usedGib, totalGib: totalGib };
+        }
+    }
+
+    function applyMetricsFields(result, data) {
+        if (!isRecord(result) || !isRecord(data)) return;
+        const live = isRecord(data.live) ? data.live : {};
+        const state = (textOf(live.state) || textOf(data.state)).toLowerCase();
+        if (state !== "") result.liveState = state;
+        const tokS = finite(live.tok_s);
+        const promptTokens = finite(live.prompt_tokens);
+        const generated = finite(live.generated);
+        const elapsed = finite(live.elapsed_s);
+        const phase = textOf(live.phase);
+        const promptTokS = finite(live.prompt_tok_s) !== null ? finite(live.prompt_tok_s) : finite(live.prefill_tok_s);
+        const generationTokS = finite(live.generation_tok_s) !== null ? finite(live.generation_tok_s) : finite(live.decode_tok_s);
+        if (tokS !== null) result.liveTokS = tokS;
+        if (promptTokS !== null) result.livePromptTokS = promptTokS;
+        if (generationTokS !== null) result.liveGenerationTokS = generationTokS;
+        if (promptTokens !== null) result.livePromptTokens = promptTokens;
+        if (generated !== null) result.liveGenerated = generated;
+        if (elapsed !== null) result.liveElapsedS = elapsed;
+        if (phase !== "") result.livePhase = phase;
+        const slots = isRecord(live.slots) ? live.slots : isRecord(data.slots) ? data.slots : null;
+        if (slots) {
+            let total = finite(slots.total);
+            if (total === null) total = finite(slots.capacity);
+            let active = finite(slots.active);
+            if (active === null) active = finite(slots.running);
+            let queued = finite(slots.queue_depth);
+            if (queued === null) queued = finite(slots.queued);
+            if (total !== null) result.slotsTotal = total;
+            if (active !== null) result.slotsActive = active;
+            if (queued !== null) result.slotsQueued = queued;
+        }
+        const kv = isRecord(live.kv) ? live.kv : isRecord(data.kv) ? data.kv : null;
+        if (kv) {
+            let used = finite(kv.used_tokens);
+            if (used === null) used = finite(kv.used);
+            let capacity = finite(kv.capacity_tokens);
+            if (capacity === null) capacity = finite(kv.capacity);
+            if (capacity === null) capacity = finite(kv.total_tokens);
+            if (used !== null) result.kvUsed = used;
+            if (capacity !== null) result.kvCapacity = capacity;
+        }
+        const totals = isRecord(data.totals) ? data.totals : isRecord(live.totals) ? live.totals : null;
+        if (totals) {
+            const requests = finite(totals.requests) !== null ? finite(totals.requests) : finite(totals.request_count);
+            const prompt = finite(totals.prompt) !== null ? finite(totals.prompt) : finite(totals.prompt_tokens);
+            const reused = finite(totals.reused) !== null ? finite(totals.reused) : finite(totals.cache_read);
+            const written = finite(totals.written) !== null ? finite(totals.written) : finite(totals.generated);
+            if (requests !== null || prompt !== null || reused !== null || written !== null) {
+                result.totals = { requests: requests, prompt: prompt, reused: reused, written: written };
+            }
+        }
+        const best = isRecord(data.best) ? data.best : null;
+        if (best) {
+            const decode = isRecord(best.decode) ? finite(best.decode.tok_s) : finite(best.decode);
+            const prefill = isRecord(best.prefill) ? finite(best.prefill.tok_s) : finite(best.prefill);
+            if (decode !== null || prefill !== null) result.best = { decode: decode, prefill: prefill };
+        }
+    }
+
+    function getProcessService() {
+        try {
+            return ctx.GetService("Process");
+        } catch (err) {
+            return null;
+        }
+    }
+
+    function isAbsoluteEnvPath(path) {
+        return path.charAt(0) === "/" || path.charAt(0) === "\\" || /^[A-Za-z]:[\\/]/.test(path);
+    }
+
+    // The host ProcessSpec has no output cap, so the child command itself must stop
+    // at ENV_FILE_MAX_CHARS + 1 characters: a huge or nonterminating env file can
+    // then never exhaust memory in the host's stdout buffer. The path is passed as
+    // an argument or through the child environment, never interpolated into a
+    // command string; only the numeric limit is embedded.
+    function envFileProcessSpec(path) {
+        const platform = App.Platform;
+        const limit = ENV_FILE_MAX_CHARS + 1;
+        if (platform === "windows") {
+            return {
+                program: "powershell.exe",
+                args: [
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; " +
+                        "$reader = [System.IO.File]::OpenText($env:MISSION_CONTROL_ENV_FILE); " +
+                        "try { " +
+                        "$limit = " + limit + "; " +
+                        "$buffer = [char[]]::new(8192); " +
+                        "$total = 0; " +
+                        "while ($total -lt $limit) { " +
+                        "$count = $reader.Read($buffer, 0, [Math]::Min($buffer.Length, $limit - $total)); " +
+                        "if ($count -le 0) { break } " +
+                        "[Console]::Out.Write($buffer, 0, $count); " +
+                        "$total += $count " +
+                        "} " +
+                        "} finally { $reader.Dispose() }",
+                ],
+                // Pass the path through the child environment, never through a command string.
+                env: { MISSION_CONTROL_ENV_FILE: path },
+                timeout: ENV_FILE_PROCESS_TIMEOUT_SECONDS,
+                encoding: "utf8",
+            };
+        }
+        if (platform === "linux" || platform === "macos") {
+            return {
+                // head -c stops at the limit, so the child never streams more than
+                // ENV_FILE_MAX_CHARS + 1 bytes (at most that many UTF-8 characters).
+                program: "head",
+                args: ["-c", String(limit), path],
+                timeout: ENV_FILE_PROCESS_TIMEOUT_SECONDS,
+                encoding: "utf8",
+            };
+        }
+        return null;
+    }
+
+    // Fail closed: the outside-workspace process fallback is only allowed when
+    // Server.IsLocal is a function that explicitly returns true. A missing or
+    // throwing IsLocal never grants the fallback.
+    function isLocalServer() {
+        try {
+            if (typeof Server.IsLocal !== "function") return false;
+            return Server.IsLocal() === true;
+        } catch (err) {
+            return false;
+        }
+    }
+
+    async function readEnvFileWithProcess(path) {
+        const spec = envFileProcessSpec(path);
+        if (spec === null) {
+            return {
+                text: "",
+                error:
+                    "Absolute env files outside the workspace require OpenCode Desktop process access; use a workspace env file or raw API key",
+            };
+        }
+        if (!isLocalServer()) {
+            return {
+                text: "",
+                error: "Absolute env files outside the workspace require the local OpenCode Desktop server",
+            };
+        }
+        const Process = getProcessService();
+        if (!Process || typeof Process.RunAsync !== "function") {
+            return { text: "", error: "Could not read env file " + path + ": process access is unavailable" };
+        }
+        try {
+            const result = await Process.RunAsync(spec);
+            if (!result || !result.ok || typeof result.stdout !== "string") {
+                return { text: "", error: "Could not read env file " + path + " with the host process API" };
+            }
+            if (result.stdout.length > ENV_FILE_MAX_CHARS) {
+                return { text: "", error: "Env file is too large to read: " + path };
+            }
+            return { text: result.stdout, error: "" };
+        } catch (err) {
+            return {
+                text: "",
+                error: "Could not read env file " + path + ". Absolute paths require allowed process access",
+            };
+        }
+    }
+
+    async function readEnvFileText(path) {
+        if (isAbsoluteEnvPath(path)) {
+            // Workspace.ReadFileAsync is confined to the workspace. Try it for compatibility,
+            // then use the desktop process reader for an absolute path outside that boundary.
+            try {
+                const result = await Workspace.ReadFileAsync(path);
+                // Any result.error is a failure, even when text is present; fall through
+                // to the bounded process reader instead of accepting a denied read.
+                if (result && typeof result.text === "string" && !result.error) {
+                    return { text: result.text, error: "" };
+                }
+            } catch (err) {
+                // The process fallback below handles paths outside the workspace.
+            }
+            return readEnvFileWithProcess(path);
+        }
+        try {
+            const result = await Workspace.ReadFileAsync(path);
+            if (!result || typeof result.text !== "string" || result.error) {
+                return { text: "", error: "Could not read env file " + path };
+            }
+            return { text: result.text, error: "" };
+        } catch (err) {
+            return { text: "", error: "Could not read env file " + path };
+        }
+    }
+
+    async function resolveApiKey(settings) {
+        if (textOf(settings.envFile).trim() !== "") {
+            const path = textOf(settings.envFile).trim();
+            try {
+                const file = await readEnvFileText(path);
+                if (file.error !== "") return { value: "", error: file.error };
+                const value = parseEnvFile(file.text, settings.envKey);
+                if (value === "") {
+                    return { value: "", error: "Variable " + settings.envKey + " was not found in " + path };
+                }
+                return { value: value, error: "" };
+            } catch (err) {
+                return { value: "", error: "Could not read env file " + path };
+            }
+        }
+        const raw = textOf(settings.apiKey).trim();
+        if (/^\{env:[A-Za-z_][A-Za-z0-9_]*\}$/.test(raw)) {
+            return { value: "", error: "Replace the old environment-variable reference with an env file or raw API key" };
+        }
+        return { value: raw, error: "" };
+    }
+
+    function applyHealthFields(result, data) {
+        if (!isRecord(result) || !isHealthPayload(data)) return;
+        const hasLoadedNames = Array.isArray(result.loadedNames) && result.loadedNames.length > 0;
+        const extras = healthExtras(data);
+        for (const key in extras) {
+            if (key === "loadedModels" && hasLoadedNames) continue;
+            if (result[key] === undefined || result[key] === null || result[key] === "") result[key] = extras[key];
+        }
+        if (Array.isArray(extras.loadedModels) && extras.loadedModels.length > 0 && !hasLoadedNames) {
+            result.loadedNames = extras.loadedModels.slice(0, 8);
+            result.modelStatusKnown = true;
+        }
+        const model = textOf(data.model);
+        if (model !== "" && !result.healthModel) result.healthModel = model;
+        if (model !== "" && data.loaded === true && !hasLoadedNames) {
+            result.loadedNames = [model];
+            result.modelStatusKnown = true;
+        }
+        const context = finite(data.max_context);
+        if (context !== null && result.healthContext === undefined) result.healthContext = context;
+    }
+
+    async function probeServer(endpoint, apiKey, onBaseline) {
+        if (!endpoint) return { state: "invalid", kind: "api", probe: "/v1/models" };
+        const headers = apiKey !== "" ? { Authorization: "Bearer " + apiKey } : null;
+        const modelsRes = await fetchJson(endpoint.modelsUrl, headers);
+        const result = interpretModels(modelsRes);
+        if (typeof onBaseline === "function") onBaseline(result);
+        // The authenticated model list remains the authoritative server status.
+        // Optional endpoints only add details after that probe has succeeded.
+        if (!result || result.state !== "online") return result;
+        try {
+            const responses = await Promise.all([
+                fetchJson(endpoint.healthUrl),
+                fetchJson(endpoint.statusUrl, headers),
+                fetchJson(endpoint.metricsUrl, headers),
+            ]);
+            const healthRes = responses[0];
+            const statusRes = responses[1];
+            const metricsRes = responses[2];
+            if (healthRes && healthRes.ok) {
+                const data = parseJsonBody(healthRes);
+                if (isHealthPayload(data)) applyHealthFields(result, data);
+            }
+            if (statusRes && statusRes.ok) {
+                const data = parseJsonBody(statusRes);
+                if (isStatusPayload(data)) applyStatusFields(result, data);
+            }
+            if (metricsRes && metricsRes.ok) {
+                const data = parseJsonBody(metricsRes);
+                if (isMetricsPayload(data)) applyMetricsFields(result, data);
+            }
+        } catch (err) {
+            // Telemetry is enrichment only; never turn a healthy model probe offline.
+        }
+        return result;
+    }
+
+    function registerUnreachable() {
+        setHealth({ state: "offline" });
+    }
+
+    function clearHealthDeadline() {
+        if (healthDeadline) {
+            healthDeadline.cancel();
+            healthDeadline = null;
+        }
+    }
+
+    function scheduleHealth() {
+        if (disposed) return;
+        if (healthTimer) {
+            healthTimer.cancel();
+            healthTimer = null;
+        }
+        healthTimer = task.delay(pollSeconds(), () => {
+            healthTimer = null;
+            task.spawn(pollHealth);
+        });
+    }
+
+    async function pollHealth(force) {
+        if (disposed) return;
+        if (healthInFlight && force !== true) return;
+        healthInFlight = true;
+        healthAttempt += 1;
+        const attempt = healthAttempt;
+        let baselineResult = null;
+        clearHealthDeadline();
+        healthDeadline = task.delay(SERVER_DEADLINE_SECONDS, () => {
+            healthDeadline = null;
+            if (disposed || healthAttempt !== attempt) return;
+            healthAttempt += 1;
+            healthInFlight = false;
+            lastCheckedAt = System.Now();
+            if (baselineResult && baselineResult.state === "online") {
+                // Same retention rule as the baseline callback: never flash
+                // the telemetry-less baseline over an existing online panel.
+                if (!isOnlineHealth()) setHealth(baselineResult);
+            } else {
+                registerUnreachable();
+            }
+            scheduleHealth();
+        });
+        const current = readSettings();
+        const endpoint = parseServerUrl(current.url);
+        let result = null;
+        if (endpoint === null) {
+            result = { state: "invalid" };
+        } else {
+            try {
+                const resolved = await resolveApiKey(current);
+                if (resolved.error !== "") {
+                    result = { state: "apiKey", message: resolved.error };
+                } else {
+                    result = await probeServer(endpoint, resolved.value, (baseline) => {
+                        baselineResult = baseline;
+                        if (baseline && baseline.state === "online" && !disposed && healthAttempt === attempt) {
+                            // The baseline is the models-only result; the
+                            // optional /health, /v1/status and /metrics
+                            // enrichment lands moments later. When the
+                            // committed presentation already shows an online
+                            // server, retain it: rendering the telemetry-less
+                            // baseline would shrink the pill and drop the
+                            // activity/hardware lines until enrichment
+                            // arrives. The final commit below always renders
+                            // the complete result, so nothing stays stale.
+                            if (!isOnlineHealth()) setHealth(baseline);
+                        }
+                    });
+                }
+            } catch (err) {
+                result = { state: "offline" };
+            }
+        }
+        if (disposed) return;
+        if (healthAttempt !== attempt) return;
+        clearHealthDeadline();
+        healthInFlight = false;
+        lastCheckedAt = System.Now();
+        if (!result || typeof result !== "object") result = { state: "offline" };
+        if (result.state === "offline") registerUnreachable();
+        else setHealth(result);
+        scheduleHealth();
+    }
+
+    function requestHealth() {
+        if (disposed) return;
+        if (healthTimer) {
+            healthTimer.cancel();
+            healthTimer = null;
+        }
+        task.spawn(pollHealth, true);
+    }
+
+    function scheduleTick() {
+        if (disposed) return;
+        if (tickTimer) {
+            tickTimer.cancel();
+            tickTimer = null;
+        }
+        tickTimer = task.delay(tickSeconds(), () => {
+            tickTimer = null;
+            if (disposed) return;
+            if (isDashboardRoute()) tick.Fire();
+            scheduleTick();
+        });
+    }
+
+    function refreshAll() {
+        tick.Fire();
+        requestHealth();
+    }
+
+    urlEditor.Changed.Connect(() => {
+        if (!disposed) dialogChanged.Fire();
+    });
+    apiKeyEditor.Changed.Connect(() => {
+        if (!disposed) dialogChanged.Fire();
+    });
+    envFileEditor.Changed.Connect(() => {
+        if (!disposed) dialogChanged.Fire();
+    });
+    envKeyEditor.Changed.Connect(() => {
+        if (!disposed) dialogChanged.Fire();
+    });
+    urlEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
+    apiKeyEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
+    envFileEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
+    envKeyEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
+
+    serverStore.Changed.Connect(() => {
+        if (disposed) return;
+        healthAttempt += 1;
+        healthInFlight = false;
+        clearHealthDeadline();
+        health = { key: "checking", state: "checking" };
+        changed.Fire();
+        requestHealth();
+    });
+
+    Composer.PickerChanged.Connect(() => {
+        if (disposed) return;
+        if (pickerTimer) {
+            pickerTimer.cancel();
+            pickerTimer = null;
+        }
+        pickerTimer = task.delay(PICKER_SETTLE_SECONDS, () => {
+            pickerTimer = null;
+            if (!disposed) changed.Fire();
+        });
+    });
+
+    Models.Changed.Connect(() => {
+        if (!disposed) changed.Fire();
+    });
+
+    App.RouteChanged.Connect((route) => {
+        if (disposed) return;
+        const kind = route && typeof route.kind === "string" ? route.kind : "";
+        if (kind === "draft" || kind === "home" || kind === "session") {
+            tick.Fire();
+            requestHealth();
+        }
+        changed.Fire();
+    });
+
+    ctx.Disposing.Connect(() => {
+        disposed = true;
+        if (healthTimer) {
+            healthTimer.cancel();
+            healthTimer = null;
+        }
+        if (tickTimer) {
+            tickTimer.cancel();
+            tickTimer = null;
+        }
+        if (pickerTimer) {
+            pickerTimer.cancel();
+            pickerTimer = null;
+        }
+        clearHealthDeadline();
+    });
+
+    task.spawn(pollHealth);
+    scheduleTick();
+
+    function modelTelemetryParts(h) {
+        const parts = [];
+        let contextShown = false;
+        if (typeof h.modelCount === "number" && h.modelCount > 0) {
+            parts.push(String(h.modelCount) + " " + (h.modelCount === 1 ? "model" : "models"));
+        }
+        const loadedNames =
+            Array.isArray(h.loadedNames) && h.loadedNames.length > 0
+                ? h.loadedNames
+                : Array.isArray(h.loadedModels)
+                  ? h.loadedModels
+                  : [];
+        if (loadedNames.length > 0) {
+            parts.push(String(loadedNames.length) + " loaded");
+            if (loadedNames.length === 1 && Array.isArray(h.modelDetails)) {
+                const detail = h.modelDetails.find((item) => item && item.id === loadedNames[0]);
+                if (detail) {
+                    let context = finite(detail.ctx);
+                    if (context === null) context = finite(h.healthContext);
+                    if (context !== null && context > 0) {
+                        parts.push(compactTokens(context) + " ctx");
+                        contextShown = true;
+                    }
+                    if (finite(detail.slots) !== null && finite(detail.slots) > 0) {
+                        parts.push(trimNumber(finite(detail.slots)) + " slots");
+                    }
+                    if (textOf(detail.kv) !== "") parts.push("KV " + detail.kv);
+                    if (finite(detail.parkedMib) !== null && finite(detail.parkedMib) > 0) {
+                        parts.push(trimNumber(finite(detail.parkedMib) / 1024) + " GB parked");
+                    }
+                }
+            }
+        } else if (h.modelStatusKnown === true && typeof h.modelCount === "number" && h.modelCount > 0) {
+            parts.push("none loaded");
+        }
+        if (!contextShown && finite(h.healthContext) !== null && finite(h.healthContext) > 0) {
+            parts.push(compactTokens(finite(h.healthContext)) + " ctx");
+        }
+        return parts;
+    }
+
+    function healthPresentationBase(h, endpoint) {
+        const host = endpoint ? endpoint.host : "";
+        const url = endpoint ? endpoint.raw : "";
+        const state = h.state;
+
+        function checkedText() {
+            if (lastCheckedAt <= 0) return "";
+            const text = fmtDate(lastCheckedAt, "time");
+            return text !== "" ? "checked " + text : "";
+        }
+
+        function baseDetail(parts) {
+            const out = [];
+            if (host !== "") out.push(host);
+            for (const part of parts || []) if (part !== "") out.push(part);
+            const checked = checkedText();
+            if (checked !== "") out.push(checked);
+            return out.join(" · ");
+        }
+
+        function modelDetail() {
+            return modelTelemetryParts(h).join(" · ");
+        }
+
+        if (state === "online") {
+            const summary = textOf(h.summary);
+            let help = "OpenAI-compatible server is online" + (url !== "" ? " at " + url : "");
+            if (summary !== "") help += " · " + summary;
+            if (Array.isArray(h.modelNames) && h.modelNames.length > 0) {
+                help += " · models: " + h.modelNames.join(", ");
+                if (typeof h.modelCount === "number" && h.modelCount > h.modelNames.length) {
+                    help += ", … (+" + String(h.modelCount - h.modelNames.length) + ")";
+                }
+            }
+            help += " · click to re-check";
+            return {
+                label: "Online",
+                dot: "status-success",
+                quiet: false,
+                sub: summary !== "" ? summary : host !== "" ? host : "API reachable",
+                detail: baseDetail([modelDetail()]),
+                help: help,
+                progress: null,
+            };
+        }
+        if (state === "apiKey") {
+            return {
+                label: "Check API key",
+                dot: "status-warning",
+                quiet: false,
+                sub: "Credential unavailable",
+                detail: baseDetail([]),
+                help: h.message || "Check the API key or env file in Mission Control settings",
+                progress: null,
+            };
+        }
+        if (state === "auth") {
+            const code = finite(h.code);
+            const codeText = String(code !== null ? code : "?");
+            return {
+                label: "Auth error",
+                dot: "status-danger",
+                quiet: false,
+                sub: "HTTP " + codeText + (host !== "" ? " · " + host : ""),
+                detail: baseDetail([h.probe || ""]),
+                help:
+                    "Server refused the request" +
+                    (endpoint ? " at " + endpoint.modelsUrl : url !== "" ? " at " + url : "") +
+                    " (HTTP " + codeText + ") · add or fix the API key or env file in Mission Control settings",
+                progress: null,
+            };
+        }
+        if (state === "error") {
+            const code = finite(h.code);
+            const codeText = String(code !== null ? code : "?");
+            return {
+                label: "Error",
+                dot: "status-danger",
+                quiet: false,
+                sub: "HTTP " + codeText + (host !== "" ? " · " + host : ""),
+                detail: baseDetail([h.probe || ""]),
+                help:
+                    "Server answered with an error" +
+                    (url !== "" ? " at " + url : "") +
+                    " (HTTP " + codeText + ") · check the URL in Mission Control settings · click to re-check",
+                progress: null,
+            };
+        }
+        if (state === "invalid") {
+            if (h.kind === "api") {
+                return {
+                    label: "Check URL",
+                    dot: "status-danger",
+                    quiet: true,
+                    sub: "Not an OpenAI-compatible API",
+                    detail: baseDetail([h.probe || ""]),
+                    help:
+                        "The server answered" +
+                        (url !== "" ? " at " + url : "") +
+                        " but did not return an OpenAI model list · check the URL in Mission Control settings",
+                    progress: null,
+                };
+            }
+            return {
+                label: "Check URL",
+                dot: "status-danger",
+                quiet: true,
+                sub: "Set server URL in settings",
+                detail: baseDetail([]),
+                help: "The server URL is not valid · click to open Mission Control settings",
+                progress: null,
+            };
+        }
+        if (state === "checking") {
+            return {
+                label: "Checking…",
+                dot: "text-muted",
+                quiet: true,
+                sub: host !== "" ? host : "No server URL",
+                detail: baseDetail([]),
+                help: "Checking server" + (url !== "" ? " at " + url : "") + " · click to re-check",
+                progress: null,
+            };
+        }
+        return {
+            label: "Offline",
+            dot: "text-muted",
+            quiet: true,
+            sub: host !== "" ? host : "No server URL",
+            detail: baseDetail([]),
+            help:
+                "Server is not reachable" +
+                (url !== "" ? " at " + url : "") +
+                " · click to re-check or open Mission Control settings",
+            progress: null,
+        };
+    }
+
+    function healthPresentation(h, endpoint) {
+        const out = healthPresentationBase(h, endpoint);
+        if (!out || typeof out !== "object" || !isRecord(h) || h.state !== "online") return out;
+
+        const activityParts = [];
+        const liveState = textOf(h.liveState).toLowerCase();
+        if (liveState === "idle") {
+            activityParts.push("Idle");
+        } else if (liveState === "reading") {
+            const promptTokens = finite(h.livePromptTokens);
+            activityParts.push(
+                promptTokens !== null && promptTokens > 0
+                    ? compactTokens(promptTokens) + " prompt tokens"
+                    : "reading prompt…"
+            );
+        } else if (liveState === "generating") {
+            const generated = finite(h.liveGenerated);
+            activityParts.push(
+                generated !== null && generated > 0
+                    ? compactTokens(generated) + " generated"
+                    : "generating"
+            );
+        } else if (liveState !== "") {
+            activityParts.push(liveState);
+        }
+        const running = finite(h.concurrencyRunning);
+        const serving = finite(h.concurrencyServing);
+        if (running !== null && running > 0) activityParts.push(trimNumber(running) + " running");
+        else if (serving !== null && serving > 0) activityParts.push(trimNumber(serving) + " serving");
+        const queued =
+            finite(h.concurrencyQueued) !== null
+                ? finite(h.concurrencyQueued)
+                : finite(h.slotsQueued);
+        if (queued !== null && queued > 0) activityParts.push(trimNumber(queued) + " queued");
+        const slotsTotal = finite(h.slotsTotal);
+        const slotsActive = finite(h.slotsActive);
+        if (slotsTotal !== null && slotsTotal > 0) {
+            activityParts.push(
+                (slotsActive !== null ? trimNumber(slotsActive) + "/" : "") +
+                    trimNumber(slotsTotal) +
+                    " slots"
+            );
+        }
+        const kvUsed = finite(h.kvUsed);
+        const kvCapacity = finite(h.kvCapacity);
+        if (kvUsed !== null && (kvUsed > 0 || (kvCapacity !== null && kvCapacity > 0))) {
+            activityParts.push(
+                "KV " +
+                    (kvUsed > 0 ? compactTokens(kvUsed) : "0") +
+                    (kvCapacity !== null && kvCapacity > 0 ? "/" + compactTokens(kvCapacity) : "")
+            );
+        }
+        if (isRecord(h.totals)) {
+            const requests = finite(h.totals.requests);
+            const prompt = finite(h.totals.prompt);
+            const reused = finite(h.totals.reused);
+            const written = finite(h.totals.written);
+            if (requests !== null && requests > 0) activityParts.push(fmtNumber(requests) + " reqs");
+            if (prompt !== null && prompt > 0) activityParts.push(compactTokens(prompt) + " tokens");
+            if (prompt !== null && prompt > 0 && reused !== null && reused > 0) {
+                activityParts.push(Math.round((reused / prompt) * 100) + "% cache");
+            }
+            if (written !== null && written > 0) activityParts.push(compactTokens(written) + " written");
+        } else {
+            const requests = finite(h.activityRequests);
+            if (requests !== null && requests > 0) activityParts.push(fmtNumber(requests) + " reqs");
+        }
+        if (activityParts.length > 0) out.activity = activityParts.join(" · ");
+
+        const extraHelp = [];
+        if (isRecord(h.best)) {
+            const bestParts = [];
+            if (finite(h.best.decode) !== null && finite(h.best.decode) > 0) {
+                bestParts.push("best " + trimNumber(finite(h.best.decode)) + " gen tok/s");
+            }
+            if (finite(h.best.prefill) !== null && finite(h.best.prefill) > 0) {
+                bestParts.push(trimNumber(finite(h.best.prefill)) + " prefill tok/s");
+            }
+            if (bestParts.length > 0) extraHelp.push(bestParts.join(" · "));
+        }
+        if (finite(h.livePromptTokS) !== null && finite(h.livePromptTokS) > 0) {
+            extraHelp.push(trimNumber(finite(h.livePromptTokS)) + " prompt tok/s");
+        }
+        if (finite(h.liveGenerationTokS) !== null && finite(h.liveGenerationTokS) > 0) {
+            extraHelp.push(trimNumber(finite(h.liveGenerationTokS)) + " generation tok/s");
+        }
+        if (isRecord(h.lastTimings)) {
+            const timings = h.lastTimings;
+            const promptN = finite(timings.promptN);
+            const cacheN = finite(timings.cacheN);
+            const predictedN = finite(timings.predictedN);
+            const promptPerSecond = finite(timings.promptPerSecond);
+            const predictedPerSecond = finite(timings.predictedPerSecond);
+            const contextTokens = (promptN !== null ? promptN : 0) + (cacheN !== null ? cacheN : 0);
+            if (
+                contextTokens > 0 ||
+                (predictedN !== null && predictedN > 0) ||
+                (promptPerSecond !== null && promptPerSecond > 0) ||
+                (predictedPerSecond !== null && predictedPerSecond > 0)
+            ) {
+                let last = "last request";
+                if (contextTokens > 0) last += " " + compactTokens(contextTokens) + " ctx";
+                if (predictedN !== null && predictedN > 0) last += " · " + compactTokens(predictedN) + " out";
+                if (promptPerSecond !== null && promptPerSecond > 0) {
+                    last += " · " + trimNumber(promptPerSecond) + " tok/s read";
+                }
+                if (predictedPerSecond !== null && predictedPerSecond > 0) {
+                    last += " · " + trimNumber(predictedPerSecond) + " tok/s gen";
+                }
+                const lastAt = finite(h.lastRequestAt);
+                if (lastAt !== null && lastAt > 0) {
+                    const age = System.Now() / 1000 - lastAt;
+                    if (age >= 0) {
+                        const text = fmtAge(age);
+                        if (text !== "") last += " · " + text;
+                    }
+                }
+                extraHelp.push(last);
+            }
+        }
+        if (textOf(h.engineVersion) !== "") extraHelp.push("engine " + h.engineVersion);
+        if (extraHelp.length > 0 && typeof out.help === "string" && out.help !== "") {
+            const marker = " · click to re-check";
+            const at = out.help.indexOf(marker);
+            const extra = " · " + extraHelp.join(" · ");
+            out.help = at >= 0 ? out.help.slice(0, at) + extra + out.help.slice(at) : out.help + extra;
+        }
+
+        const hardwareParts = [];
+        const uptime = fmtDuration(h.uptimeSeconds);
+        if (uptime !== "") hardwareParts.push("up " + uptime);
+        if (isRecord(h.gpu)) {
+            const gpu = h.gpu;
+            const parts = [];
+            if (textOf(gpu.name) !== "") parts.push(gpu.name);
+            if (finite(gpu.utilPct) !== null) parts.push(trimNumber(finite(gpu.utilPct)) + "%");
+            if (finite(gpu.tempC) !== null) parts.push(trimNumber(finite(gpu.tempC)) + "°C");
+            if (finite(gpu.powerW) !== null) parts.push(trimNumber(finite(gpu.powerW)) + "W");
+            if (finite(gpu.usedMib) !== null && finite(gpu.totalMib) !== null) {
+                parts.push(fmtGb(finite(gpu.usedMib)) + "/" + fmtGb(finite(gpu.totalMib)) + " VRAM");
+            }
+            if (parts.length > 0) hardwareParts.push(parts.join(" · "));
+        }
+        if (isRecord(h.ram)) {
+            const used = finite(h.ram.usedGib);
+            const total = finite(h.ram.totalGib);
+            if (used !== null || total !== null) {
+                hardwareParts.push(
+                    "RAM " +
+                        (used !== null ? trimNumber(used) : "?") +
+                        "/" +
+                        (total !== null ? trimNumber(total) : "?") +
+                        " GiB"
+                );
+            }
+        }
+        if (hardwareParts.length > 0) out.hardware = hardwareParts.join(" · ");
+
+        if (out.label === "Online" && liveState === "generating") {
+            const tokS = finite(h.liveTokS);
+            out.sub = "generating" + (tokS !== null && tokS > 0 ? " · " + trimNumber(tokS) + " tok/s" : "");
+        } else if (out.label === "Online" && liveState === "reading") {
+            out.sub = "reading prompt…";
+        }
+        return out;
+    }
+
+    function localDayNumber(ms, offsetSeconds) {
+        const local = ms + offsetSeconds * 1000;
+        const d = new Date(local);
+        return Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / DAY_MS);
+    }
+
+    function dayKey(dayNumber) {
+        const d = new Date(dayNumber * DAY_MS);
+        return String(d.getUTCFullYear()) + "-" + pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate());
+    }
+
+    function dayNoonMs(dayNumber, offsetSeconds) {
+        return dayNumber * DAY_MS + 12 * 3600000 - offsetSeconds * 1000;
+    }
+
+    function greetingForHour(hour) {
+        if (hour < 5) return "Working late";
+        if (hour < 12) return "Good morning";
+        if (hour < 18) return "Good afternoon";
+        return "Good evening";
+    }
+
+    // ---- Data access ----------------------------------------------------------
+
+    function currentModel() {
+        try {
+            const m = Composer.Model();
+            return m && typeof m === "object" ? m : null;
+        } catch (err) {
+            return null;
+        }
+    }
+
+    function currentAgent() {
+        try {
+            const a = Composer.Agent();
+            return typeof a === "string" ? a : "";
+        } catch (err) {
+            return "";
+        }
+    }
+
+    function modelInfoFor(m) {
+        if (!m) return null;
+        const providerId = textOf(m.providerId);
+        const modelId = textOf(m.modelId);
+        if (providerId === "" || modelId === "") return null;
+        try {
+            const info = Models.Get(providerId, modelId);
+            return info && typeof info === "object" ? info : null;
+        } catch (err) {
+            return null;
+        }
+    }
+
+    function resolveDirectory(props, route) {
+        const fromProps = props && typeof props.directory === "string" ? props.directory : "";
+        if (fromProps !== "") return fromProps;
+        let fromComposer = "";
+        try {
+            fromComposer = textOf(Composer.Directory());
+        } catch (err) {
+            fromComposer = "";
+        }
+        if (fromComposer !== "") return fromComposer;
+        return route && typeof route.directory === "string" ? route.directory : "";
+    }
+
+    function safeResource(path, version, serverKey) {
+        try {
+            if (serverKey !== "") return Server.Resource(path, version, false, { server: serverKey });
+            return Server.Resource(path, version, false);
+        } catch (err) {
+            return null;
+        }
+    }
+
+    function resourceJson(res) {
+        if (!res) return null;
+        if (res.status !== "ready") return null;
+        return res.json !== undefined ? res.json : null;
+    }
+
+    function resourceGeneration(res) {
+        return res && typeof res.generation === "number" ? res.generation : 0;
+    }
+
+    function tileProps(key, clickable, onPress, help) {
+        const out = merge(TILE, { key: key, help: help });
+        if (clickable) {
+            out.hover = "surface-2";
+            out.press = "surface-3";
+            out.cursor = "pointer";
+            out.role = "button";
+            if (onPress) out.onPress = onPress;
+        }
+        return out;
+    }
+
+    function tileHeader(label, rightNodes) {
+        const children = [ui.text(label, LABEL_STYLE)];
+        if (rightNodes && rightNodes.length > 0) children.push(ui.row(BADGE_GROUP, rightNodes));
+        return ui.row(TILE_HEAD, children);
+    }
+
+    // ---- Tiles ----------------------------------------------------------------
+
+    function routerTile(view, endpoint) {
+        const h = healthPresentation(health, endpoint);
+        const onPress = view.Handler(() => {
+            if (health.state === "invalid") openSettingsDialog();
+            else requestHealth();
+        });
+        const headerRight = [ui.box(merge(DOT_STYLE, { fill: h.dot }))];
+        const children = [
+            tileHeader("OPENAI SERVER", headerRight),
+            ui.text(h.label, h.quiet ? MAIN_QUIET_STYLE : MAIN_STYLE),
+            ui.text(h.sub, SUB_STYLE),
+        ];
+        if (h.detail) children.push(ui.text(h.detail, DETAIL_STYLE));
+        if (h.activity) children.push(ui.text(h.activity, DETAIL_STYLE));
+        if (h.hardware) children.push(ui.text(h.hardware, DETAIL_STYLE));
+        return ui.col(tileProps("mission-control-router", true, onPress, h.help), children);
+    }
+
+    // Aggregates recorded usage for one provider/model across all variants.
+    function statsForModel(statsRes, providerId, modelId) {
+        if (providerId === "" || modelId === "") return null;
+        const payload = resourceJson(statsRes);
+        const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
+        if (!data || !Array.isArray(data.models)) return null;
+        const agg = { steps: 0, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, found: false };
+        for (let i = 0; i < data.models.length; i += 1) {
+            const entry = data.models[i];
+            if (!isRecord(entry) || !isRecord(entry.model)) continue;
+            if (textOf(entry.model.providerID) !== providerId || textOf(entry.model.id) !== modelId) continue;
+            agg.found = true;
+            agg.steps += Math.max(0, finite(entry.steps) || 0);
+            const tokens = isRecord(entry.tokens) ? entry.tokens : null;
+            if (tokens) {
+                agg.input += Math.max(0, finite(tokens.input) || 0);
+                agg.output += Math.max(0, finite(tokens.output) || 0);
+                agg.reasoning += Math.max(0, finite(tokens.reasoning) || 0);
+                if (isRecord(tokens.cache)) {
+                    agg.cacheRead += Math.max(0, finite(tokens.cache.read) || 0);
+                    agg.cacheWrite += Math.max(0, finite(tokens.cache.write) || 0);
+                }
+            }
+        }
+        return agg.found ? agg : null;
+    }
+
+    function modelTile(model, info, agent, statsRes) {
+        const badges = [];
+        if (model) {
+            const variant = textOf(model.variant);
+            if (variant !== "") {
+                badges.push(
+                    ui.badge({
+                        key: "mission-control-variant",
+                        text: variant,
+                        variant: "neutral",
+                        highContrast: true,
+                    })
+                );
+            }
+        }
+        let main = "No model selected";
+        let mainStyle = MAIN_QUIET_STYLE;
+        let sub = "Start a new session to pick a model";
+        let detail = "No composer model is active";
+        let help = "No composer model is active";
+        if (model) {
+            main = textOf(model.name) || textOf(model.modelId) || "Model";
+            mainStyle = MAIN_STYLE;
+            const modelId = textOf(model.modelId);
+            const providerId = textOf(model.providerId);
+            const limit = info ? finite(info.contextLimit) : null;
+            const parts = [];
+            if (limit !== null && limit > 0) parts.push(compactTokens(limit) + " ctx");
+            if (agent !== "") parts.push(agent + " agent");
+            sub = parts.join(" · ");
+            if (sub === "") {
+                if (modelId !== "") sub = modelId;
+                else if (providerId !== "") sub = providerId;
+                else sub = "model";
+            }
+            const helpParts = [providerId + "/" + modelId];
+            if (limit !== null && limit > 0) helpParts.push(fmtNumber(limit) + " token context");
+            const outLimit = info ? finite(info.outputLimit) : null;
+            if (outLimit !== null && outLimit > 0) helpParts.push(fmtNumber(outLimit) + " output");
+            helpParts.push(agent !== "" ? "agent " + agent : "no agent selected");
+            help = helpParts.join(" · ");
+            const detailParts = [];
+            const usage = statsForModel(statsRes, providerId, modelId);
+            if (usage) {
+                if (usage.steps > 0) detailParts.push(fmtNumber(usage.steps) + " steps");
+                if (usage.input > 0) detailParts.push(compactTokens(usage.input) + " in");
+                if (usage.output > 0) detailParts.push(compactTokens(usage.output) + " out");
+                const cacheDenom = usage.input + usage.cacheRead;
+                if (cacheDenom > 0 && usage.cacheRead > 0) {
+                    detailParts.push(Math.round((usage.cacheRead / cacheDenom) * 100) + "% cache");
+                }
+            } else {
+                if (providerId !== "" || modelId !== "") {
+                    detailParts.push(providerId !== "" && modelId !== "" ? providerId + "/" + modelId : providerId || modelId);
+                }
+                if (outLimit !== null && outLimit > 0) detailParts.push(fmtNumber(outLimit) + " output");
+            }
+            const loadedNames =
+                Array.isArray(health.loadedNames) && health.loadedNames.length > 0
+                    ? health.loadedNames
+                    : Array.isArray(health.loadedModels)
+                      ? health.loadedModels
+                      : [];
+            if (loadedNames.indexOf(modelId) >= 0) {
+                detailParts.push("loaded on server");
+            } else if (
+                health.modelStatusKnown === true &&
+                Array.isArray(health.modelNames) &&
+                health.modelNames.indexOf(modelId) >= 0
+            ) {
+                detailParts.push("unloaded on server");
+            }
+            detail = detailParts.join(" · ");
+        }
+        return ui.col(tileProps("mission-control-model", false, null, help), [
+            tileHeader("MODEL", badges),
+            ui.text(main, mainStyle),
+            ui.text(sub, SUB_STYLE),
+            ui.text(detail, DETAIL_STYLE),
+        ]);
+    }
+
+    function workspaceTile(view, dir, vcsRes, statusRes) {
+        if (dir === "") {
+            return ui.col(tileProps("mission-control-workspace", false, null, "No workspace folder is selected"), [
+                tileHeader("WORKSPACE", []),
+                ui.text("No workspace", MAIN_QUIET_STYLE),
+                ui.text("No folder selected", SUB_STYLE),
+            ]);
+        }
+        const name = basename(dir);
+        const vcsData = resourceJson(vcsRes);
+        const statusData = resourceJson(statusRes);
+        const branchObj =
+            isRecord(vcsData) && isRecord(vcsData.data) && isRecord(vcsData.data.branch) ? vcsData.data.branch : null;
+        const branch = branchObj ? textOf(branchObj.current) : "";
+
+        let entries = null;
+        if (isRecord(statusData) && Array.isArray(statusData.data)) entries = statusData.data;
+        else if (Array.isArray(statusData)) entries = statusData;
+
+        let dirtyCount = null;
+        let additions = 0;
+        let deletions = 0;
+        if (entries !== null) {
+            dirtyCount = entries.length;
+            for (let i = 0; i < entries.length; i += 1) {
+                const item = entries[i];
+                if (!isRecord(item)) continue;
+                const add = finite(item.additions);
+                const del = finite(item.deletions);
+                if (add !== null && add > 0) additions += add;
+                if (del !== null && del > 0) deletions += del;
+            }
+        }
+
+        let sub = "";
+        if (branch !== "") {
+            if (dirtyCount === null) {
+                if (statusRes && statusRes.status === "error") sub = branch + " · status unavailable";
+                else sub = branch + " · checking changes…";
+            } else if (dirtyCount === 0) {
+                sub = branch + " · clean";
+            } else {
+                sub = branch + " · " + String(dirtyCount) + " changed";
+            }
+        } else if (vcsRes && vcsRes.status === "error") {
+            sub =
+                dirtyCount !== null && dirtyCount > 0
+                    ? "not git · " + String(dirtyCount) + " changed"
+                    : "Not a git repository";
+        } else if (vcsData !== null) {
+            if (branchObj !== null) {
+                if (dirtyCount === null || dirtyCount === 0) sub = "detached HEAD";
+                else sub = "detached HEAD · " + String(dirtyCount) + " changed";
+            } else {
+                sub =
+                    dirtyCount !== null && dirtyCount > 0
+                        ? "not git · " + String(dirtyCount) + " changed"
+                        : "Not a git repository";
+            }
+        } else {
+            sub = "Reading git state…";
+        }
+
+        const helpParts = [dir];
+        if (branch !== "") helpParts.push("branch " + branch);
+        const defaultBranch = branchObj ? textOf(branchObj.default) : "";
+        if (defaultBranch !== "" && defaultBranch !== branch) helpParts.push("default " + defaultBranch);
+        if (dirtyCount !== null) {
+            if (dirtyCount === 0) {
+                helpParts.push("working tree clean");
+            } else {
+                let diff = String(dirtyCount) + " " + plural(dirtyCount, "file", "files") + " changed";
+                if (additions > 0 || deletions > 0) {
+                    diff += " (+" + String(additions) + " -" + String(deletions) + ")";
+                }
+                helpParts.push(diff);
+            }
+        }
+        helpParts.push("click to copy path");
+        const help = helpParts.join(" · ");
+
+        const onPress = view.Handler(() => {
+            System.CopyText(dir);
+            Toast.Info("Copied workspace path", dir);
+        });
+
+        const detailParts = [dir];
+        if (additions > 0 || deletions > 0) detailParts.push("+" + String(additions) + " −" + String(deletions));
+        if (defaultBranch !== "" && defaultBranch !== branch) detailParts.push("default " + defaultBranch);
+        const detail = detailParts.join(" · ");
+
+        return ui.col(tileProps("mission-control-workspace", true, onPress, help), [
+            tileHeader("WORKSPACE", []),
+            ui.text(name !== "" ? name : dir, MAIN_STYLE),
+            ui.text(sub, SUB_STYLE),
+            ui.text(detail, DETAIL_STYLE),
+        ]);
+    }
+
+    function activityTile(view, statsRes, now, offsetSeconds) {
+        const payload = resourceJson(statsRes);
+        const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
+        const loaded = isRecord(data);
+        const statsLoading = !loaded && (!statsRes || statsRes.status !== "error");
+
+        const todayNum = localDayNumber(now, offsetSeconds);
+        const stepsByDay = {};
+        if (loaded && Array.isArray(data.activity)) {
+            for (let i = 0; i < data.activity.length; i += 1) {
+                const item = data.activity[i];
+                if (!isRecord(item)) continue;
+                const key = textOf(item.date).slice(0, 10);
+                if (key.length !== 10) continue;
+                const stepValue = finite(item.steps);
+                if (stepValue === null) continue;
+                const prev = finite(stepsByDay[key]);
+                stepsByDay[key] = (prev !== null ? prev : 0) + Math.max(0, stepValue);
+            }
+        }
+
+        const days = [];
+        let maxSteps = 0;
+        let weekSteps = 0;
+        for (let i = WEEK_DAYS - 1; i >= 0; i -= 1) {
+            const dayNum = todayNum - i;
+            const key = dayKey(dayNum);
+            const value = finite(stepsByDay[key]);
+            const count = value !== null ? value : 0;
+            if (count > maxSteps) maxSteps = count;
+            weekSteps += count;
+            days.push({ dayNum: dayNum, key: key, steps: count, age: i });
+        }
+        const todaySteps = days[days.length - 1].steps;
+
+        const bars = [];
+        if (loaded) {
+            for (let i = 0; i < days.length; i += 1) {
+                const day = days[i];
+                const isToday = i === days.length - 1;
+                const h =
+                    day.steps > 0
+                        ? Math.max(3, Math.round((day.steps / Math.max(1, maxSteps)) * BAR_MAX_HEIGHT))
+                        : 2;
+                const noon = dayNoonMs(day.dayNum, offsetSeconds);
+                const dateLabel = fmtDate(noon, "monthDay");
+                let rel = null;
+                try {
+                    rel = I18n.RelativeDay(-day.age);
+                } catch (err) {
+                    rel = null;
+                }
+                let label = dateLabel !== "" ? dateLabel : day.key;
+                if (rel && rel !== "") label += " (" + rel + ")";
+                const tip =
+                    label + " — " + fmtNumber(day.steps) + " " + plural(day.steps, "step", "steps");
+                bars.push(
+                    ui.box(
+                        merge(BAR_STYLE, {
+                            key: "mission-control-bar-" + day.key,
+                            h: h,
+                            opacity: isToday ? 1 : 0.4,
+                            help: tip,
+                        })
+                    )
+                );
+            }
+        } else {
+            for (let i = 0; i < WEEK_DAYS; i += 1) {
+                const dayNum = todayNum - (WEEK_DAYS - 1 - i);
+                bars.push(
+                    ui.box({
+                        key: "mission-control-bar-" + dayKey(dayNum),
+                        grow: 1,
+                        minW: 3,
+                        h: 2,
+                        radius: 2,
+                        fill: "surface-4",
+                        help: statsLoading ? "Loading activity…" : "Activity unavailable",
+                    })
+                );
+            }
+        }
+
+        const badges = [];
+        const streakValue = loaded ? finite(data.streak) : null;
+        if (streakValue !== null && streakValue > 0) {
+            badges.push(
+                ui.badge({
+                    key: "mission-control-streak",
+                    text: String(Math.round(streakValue)) + "d streak",
+                    variant: "subtle",
+                })
+            );
+        }
+
+        let main = "—";
+        let mainStyle = MAIN_QUIET_STYLE;
+        let sub = statsLoading ? "Loading activity…" : "Activity unavailable";
+        let detail2 = "";
+        let detail3 = "";
+        let help = statsLoading ? "Reading recorded activity" : "Activity stats could not be loaded";
+        if (loaded) {
+            main = fmtNumber(todaySteps) + " today";
+            mainStyle = MAIN_STYLE;
+            const compactWeek = fmtNumber(weekSteps, { notation: "compact", maxFraction: 1 }) || compactTokens(weekSteps);
+            sub = compactWeek + " " + plural(weekSteps, "step", "steps") + " · 7d";
+            const helpParts = [];
+            const sessions = finite(data.sessions);
+            const prompts = finite(data.prompts);
+            const activeDays = finite(data.activeDays);
+            const totalSteps = finite(data.steps);
+            const cost = finite(data.cost);
+            if (sessions !== null) {
+                helpParts.push(fmtNumber(sessions) + " " + plural(sessions, "session", "sessions"));
+            }
+            if (prompts !== null) {
+                helpParts.push(fmtNumber(prompts) + " " + plural(prompts, "prompt", "prompts"));
+            }
+            if (activeDays !== null) {
+                helpParts.push(fmtNumber(activeDays) + " active " + plural(activeDays, "day", "days"));
+            }
+            if (streakValue !== null) {
+                helpParts.push(fmtNumber(streakValue) + " day streak");
+            }
+            if (totalSteps !== null) {
+                helpParts.push(fmtNumber(totalSteps) + " steps total");
+            }
+            if (cost !== null && cost > 0) {
+                helpParts.push("$" + cost.toFixed(2) + " recorded");
+            }
+            helpParts.push(fmtNumber(weekSteps) + " steps in the last 7 days");
+            help = "Recorded activity: " + helpParts.join(" · ");
+            const tokens = isRecord(data.tokens) ? data.tokens : null;
+            if (tokens) {
+                const tokenParts = [];
+                const input = finite(tokens.input);
+                const output = finite(tokens.output);
+                const reasoning = finite(tokens.reasoning);
+                if (input !== null && input > 0) tokenParts.push(compactTokens(input) + " in");
+                if (output !== null && output > 0) tokenParts.push(compactTokens(output) + " out");
+                if (reasoning !== null && reasoning > 0) tokenParts.push(compactTokens(reasoning) + " reasoning");
+                if (isRecord(tokens.cache)) {
+                    const read = finite(tokens.cache.read);
+                    if (read !== null && read > 0) {
+                        let hit = compactTokens(read) + " cache";
+                        if (input !== null && input + read > 0) {
+                            hit += " · " + Math.round((read / (input + read)) * 100) + "%";
+                        }
+                        tokenParts.push(hit);
+                    }
+                }
+                if (tokenParts.length > 0) detail2 = tokenParts.join(" · ");
+            }
+            if (Array.isArray(data.models)) {
+                const byModel = {};
+                for (let i = 0; i < data.models.length; i += 1) {
+                    const entry = data.models[i];
+                    if (!isRecord(entry) || !isRecord(entry.model)) continue;
+                    const key = textOf(entry.model.providerID) + "/" + textOf(entry.model.id);
+                    if (key === "/") continue;
+                    const bucket = byModel[key] || (byModel[key] = { steps: 0, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 });
+                    bucket.steps += Math.max(0, finite(entry.steps) || 0);
+                    if (isRecord(entry.tokens)) {
+                        bucket.input += Math.max(0, finite(entry.tokens.input) || 0);
+                        bucket.output += Math.max(0, finite(entry.tokens.output) || 0);
+                        bucket.reasoning += Math.max(0, finite(entry.tokens.reasoning) || 0);
+                        if (isRecord(entry.tokens.cache)) {
+                            bucket.cacheRead += Math.max(0, finite(entry.tokens.cache.read) || 0);
+                            bucket.cacheWrite += Math.max(0, finite(entry.tokens.cache.write) || 0);
+                        }
+                    }
+                }
+                let topKey = "";
+                let top = null;
+                for (const key in byModel) {
+                    if (!top || byModel[key].steps > top.steps) {
+                        top = byModel[key];
+                        topKey = key;
+                    }
+                }
+                if (top && top.steps > 0) {
+                    const topParts = ["Top · " + topKey, fmtNumber(top.steps) + " steps"];
+                    if (top.input > 0) topParts.push(compactTokens(top.input) + " in");
+                    if (top.output > 0) topParts.push(compactTokens(top.output) + " out");
+                    detail3 = topParts.join(" · ");
+                }
+            }
+        }
+
+        const children = [
+            tileHeader("ACTIVITY", badges),
+            ui.text(main, mainStyle),
+            ui.text(sub, SUB_STYLE),
+            ui.row(BARS_STYLE, bars),
+        ];
+        if (detail2) children.push(ui.text(detail2, DETAIL_STYLE));
+        if (detail3) children.push(ui.text(detail3, DETAIL_STYLE));
+        return ui.col(tileProps("mission-control-activity", false, null, help), children);
+    }
+
+    // ---- Slot render ----------------------------------------------------------
+
+    // Task lists (todowrite) for the session bar's Tasks box: the main
+    // session's checklist plus each running subagent's. Cached and refreshed
+    // at most every 4s.
+    const sessionTodosCache = new Map();
+    const sessionTodosPending = new Set();
+
+    function parseSessionTasks(messages) {
+        const ordered = (Array.isArray(messages) ? messages.slice() : []).sort((a, b) => {
+            const ta = isRecord(a) && isRecord(a.time) ? finite(a.time.created) || 0 : 0;
+            const tb = isRecord(b) && isRecord(b.time) ? finite(b.time.created) || 0 : 0;
+            return ta - tb;
+        });
+        const order = [];
+        const latest = new Map();
+        const subagents = [];
+        const seenSubagents = new Set();
+        const toolEvents = [];
+        let lastText = '';
+        let firstUserText = '';
+        let firstMessageText = '';
+        for (const message of ordered) {
+            const parts = isRecord(message) ? (Array.isArray(message.parts) ? message.parts : (Array.isArray(message.content) ? message.content : [])) : [];
+            let messageText = '';
+            for (const part of parts) {
+                if (!isRecord(part)) continue;
+                if (textOf(part.type) === 'text') {
+                    const text = textOf(part.text) || (isRecord(part.state) ? textOf(part.state.text) : '');
+                    if (text.trim() !== '') { lastText = snippetText(text, 80); messageText += (messageText ? '\n' : '') + text; }
+                    continue;
+                }
+                if (textOf(part.type) !== 'tool') continue;
+                const state = isRecord(part.state) ? part.state : part;
+                const name = textOf(part.name) || textOf(part.tool);
+                const input = isRecord(state.input) ? state.input : {};
+                let rawLabel = textOf(input.description) || textOf(input.prompt) || textOf(input.command) || textOf(input.filePath) || textOf(input.pattern) || textOf(input.query) || textOf(input.path);
+                const fp = textOf(input.filePath) || textOf(input.path);
+                if (fp && rawLabel === fp) rawLabel = fp.split(/[\\/]/).pop() || fp;
+                const label = snippetText(rawLabel, 40);
+                let inputText = '';
+                try { inputText = JSON.stringify(state.input || {}); } catch (err) { inputText = ''; }
+                toolEvents.push({ name, status: textOf(state.status), label, inputText });
+                if (name === 'todowrite') {
+                    const input = parseMaybeJson(state.input);
+                    const output = parseMaybeJson(state.output);
+                    const list = (isRecord(state.metadata) && Array.isArray(state.metadata.todos) && state.metadata.todos)
+                        || (isRecord(input) && Array.isArray(input.todos) ? input.todos : null)
+                        || (isRecord(output) && Array.isArray(output.todos) ? output.todos : null)
+                        || (isRecord(part.metadata) && Array.isArray(part.metadata.todos) ? part.metadata.todos : null)
+                        || (isRecord(part.output) && Array.isArray(part.output.todos) ? part.output.todos : null);
+                    if (!Array.isArray(list)) continue;
+                    for (const t of list) {
+                        if (!isRecord(t) || typeof t.content !== 'string') continue;
+                        if (!latest.has(t.content)) order.push(t.content);
+                        latest.set(t.content, { content: t.content, status: textOf(t.status) || 'pending' });
+                    }
+                } else if ((name === 'task' || name === 'agent') && textOf(state.status) === 'running') {
+                    const input = isRecord(state.input) ? state.input : {};
+                    const type = textOf(input.subagent_type) || name;
+                    const description = snippetText(textOf(input.description) || textOf(input.prompt), 48);
+                    const key = type + '\n' + description;
+                    if (!seenSubagents.has(key)) {
+                        seenSubagents.add(key);
+                        subagents.push({ type, description });
+                    }
+                }
+            }
+            if (firstUserText === '' && textOf(message.role) === 'user') firstUserText = messageText;
+            if (firstMessageText === '' && messageText !== '') firstMessageText = messageText;
+        }
+        const activeTools = [];
+        const seenTools = new Set();
+        for (const ev of toolEvents) {
+            if (ev.status === 'running' && ev.name !== '') {
+                const key = ev.name + '\n' + ev.label;
+                if (!seenTools.has(key)) { seenTools.add(key); activeTools.push({ name: ev.name, label: ev.label }); }
+            }
+        }
+        const steps = [];
+        for (const ev of toolEvents) {
+            if (ev.name === '') continue;
+            const prev = steps[steps.length - 1];
+            if (!prev || prev.name !== ev.name || prev.label !== ev.label || prev.status !== ev.status) steps.push({ name: ev.name, label: ev.label, status: ev.status });
+        }
+        const planned = assignPlannedStatuses(parsePlannedInstructions(firstUserText || firstMessageText), toolEvents);
+        return { todos: order.map((key) => latest.get(key)), subagents: subagents.slice(-3), activeTools: activeTools.slice(-2), steps, planned, lastText };
+    }
+
+    // Subagents have no todowrite tool, so their planned checklist comes from
+    // the numbered instruction list in their first user message. Progress is
+    // tracked from tool history: a step is completed when a matching tool
+    // completes, the next one is in progress while a tool is running.
+    function parsePlannedInstructions(text) {
+        const items = [];
+        for (const rawLine of String(text || '').split(/\n+/)) {
+            const m = rawLine.match(/^\s*(?:\(?\d+\)?[\.)])\s+(.+)$/);
+            if (!m) continue;
+            const num = parseInt(rawLine.match(/\d+/)[0], 10);
+            if (items.length > 0 && num !== items.length + 1) continue;
+            if (items.length === 0 && num !== 1) continue;
+            const body = m[1].trim();
+            const quoted = body.match(/^"([^"]+)"\s*(?:—|-)?\s*(.*)$/) || body.match(/^'([^']+)'\s*(?:—|-)?\s*(.*)$/);
+            const title = (quoted ? quoted[1] : body.split(/\s+—\s+|\s+-\s+/)[0]).trim().replace(/[.。]+$/, '');
+            if (title.length < 3) continue;
+            items.push({ title, detail: quoted && quoted[2] ? quoted[2] : body });
+        }
+        return items.length >= 2 ? items : [];
+    }
+
+    const PLANNED_COMMON = new Set(['users', 'desktop', 'software', 'oledscreensaver', 'config', 'opencode', 'plugins', 'mission', 'control', 'inspector', 'init', 'json', 'txt', 'cmd', 'the', 'and', 'for', 'with', 'this', 'that', 'from', 'into', 'each', 'step', 'steps', 'task', 'tasks', 'work', 'then', 'after', 'before', 'using', 'use', 'all', 'any']);
+    function plannedTokens(text) {
+        const out = new Set();
+        for (const tok of String(text).toLowerCase().match(/[a-z0-9][a-z0-9._-]{2,}/g) || []) {
+            if (tok.indexOf('.') >= 0 || (tok.length >= 5 && !PLANNED_COMMON.has(tok))) out.add(tok);
+        }
+        return out;
+    }
+    function plannedScore(item, ev) {
+        const a = plannedTokens(item.title + ' ' + item.detail);
+        const b = plannedTokens(ev.name + ' ' + ev.label + ' ' + ev.inputText);
+        let score = 0;
+        for (const t of a) if (b.has(t)) score += t.indexOf('.') >= 0 ? 3 : 1;
+        return score;
+    }
+    function assignPlannedStatuses(planned, toolEvents) {
+        if (planned.length === 0) return [];
+        const statuses = planned.map(() => 'pending');
+        let pointer = 0;
+        for (const ev of toolEvents) {
+            if (ev.name === '' || ev.name === 'todowrite' || ev.name === 'task' || ev.name === 'agent') continue;
+            if (ev.status === 'running') { if (pointer < planned.length) statuses[pointer] = 'in_progress'; break; }
+            if (ev.status !== 'completed') continue;
+            let matched = -1;
+            for (let i = pointer; i < planned.length; i++) { if (plannedScore(planned[i], ev) >= 2) { matched = i; break; } }
+            if (matched >= 0) { for (let i = pointer; i <= matched; i++) statuses[i] = 'completed'; pointer = matched + 1; }
+            else if (pointer < planned.length) { statuses[pointer] = 'completed'; pointer++; }
+        }
+        return planned.map((item, i) => ({ content: item.title, status: statuses[i] }));
+    }
+    function snippetText(text, max) {
+        const clean = text.replace(/\s+/g, " ").trim();
+        return clean.length <= max ? clean : clean.slice(0, Math.max(1, max - 3)) + "...";
+    }
+
+    function parseMaybeJson(value) {
+        if (typeof value === "string") {
+            try {
+                return JSON.parse(value);
+            } catch (err) {
+                return null;
+            }
+        }
+        return value;
+    }
+
+    // Content signature of a cached session-task entry. Two fetches with the
+    // same signature must not trigger a redraw: the bar only rebuilds when
+    // what it shows actually changed.
+    function todosContentSig(entry) {
+        if (!isRecord(entry)) return "";
+        try {
+            return JSON.stringify([
+                entry.todos || [],
+                entry.subagents || [],
+                entry.activeTools || [],
+                entry.steps || [],
+                entry.planned || [],
+                entry.lastText || "",
+            ]);
+        } catch (err) {
+            return String(entry.fetchedAt || 0);
+        }
+    }
+
+    function sessionTodos(sessionId) {
+        if (!sessionId || typeof Server.RequestAsync !== "function") return { todos: [], subagents: [], activeTools: [], steps: [], planned: [], lastText: "" };
+        const entry = sessionTodosCache.get(sessionId);
+        if ((!entry || Date.now() - entry.fetchedAt > 4000) && !sessionTodosPending.has(sessionId)) {
+            sessionTodosPending.add(sessionId);
+            task.spawn(async () => {
+                try {
+                    const res = await Server.RequestAsync("GET", "/api/session/" + Server.EncodeUri(sessionId) + "/message");
+                    const list = res && res.ok
+                        ? (Array.isArray(res.json) ? res.json : (Array.isArray(res.json && res.json.data) ? res.json.data : null))
+                        : null;
+                    if (list) {
+                        const parsed = parseSessionTasks(list);
+                        const previous = sessionTodosCache.get(sessionId);
+                        const next = {
+                            todos: parsed.todos,
+                            subagents: parsed.subagents,
+                            activeTools: parsed.activeTools,
+                            steps: parsed.steps,
+                            planned: parsed.planned,
+                            lastText: parsed.lastText,
+                            fetchedAt: Date.now(),
+                        };
+                        next.sig = todosContentSig(next);
+                        sessionTodosCache.set(sessionId, next);
+                        // Fire only on a real content change. An identical
+                        // refetch used to fire the global changed signal
+                        // every 4s per session, redrawing the whole window
+                        // and rebuilding the bar even though nothing moved.
+                        if (!previous || previous.sig !== next.sig) changed.Fire();
+                    }
+                } catch (err) {
+                    // keep the previous cache; the next render retries
+                } finally {
+                    sessionTodosPending.delete(sessionId);
+                }
+            });
+        }
+        return entry
+            ? { todos: entry.todos, subagents: entry.subagents, activeTools: entry.activeTools || [], steps: entry.steps || [], planned: entry.planned || [], lastText: entry.lastText || "" }
+            : { todos: [], subagents: [], activeTools: [], steps: [], planned: [], lastText: "" };
+    }
+
+    // Memo version for the session bar: everything the bar renders. A redraw
+    // whose version is unchanged reuses the cached subtree instead of
+    // rebuilding it, so fires that change nothing the bar shows (model list,
+    // picker settle, identical task refetches) no longer flash the panel.
+    function sessionBarVersion(props, sessionId) {
+        const todoParts = [];
+        try {
+            sessionTodosCache.forEach((entry, sid) => {
+                todoParts.push(sid + "=" + (isRecord(entry) && typeof entry.sig === "string" ? entry.sig : ""));
+            });
+        } catch (err) { /* cache unavailable */ }
+        const childParts = [];
+        try {
+            const all = typeof Sessions.List === "function" ? Sessions.List() : [];
+            if (sessionId !== "" && Array.isArray(all)) {
+                for (const child of all) {
+                    if (child && child.parentId === sessionId) {
+                        childParts.push(textOf(child.id) + "=" + (typeof child.version === "number" ? String(child.version) : ""));
+                    }
+                }
+            }
+        } catch (err) { /* session list unavailable */ }
+        return [
+            "mc-bar-v2",
+            isRecord(health) && typeof health.key === "string" ? health.key : "",
+            String(serverStore.Version()),
+            String(tasksStore.Version()),
+            localeId(),
+            themeId(),
+            textOf(props && props.sessionId),
+            sessionId,
+            todoParts.join(";"),
+            childParts.join(";"),
+        ].join("|");
+    }
+
+    // Compact status bar for active sessions: a task checklist on the left
+    // (main session only), server state on the right, plus settings/refresh
+    // actions. The full dashboard stays on the draft route.
+    function renderSessionBar(view, props) {
+        let sessionId = props && typeof props.sessionId === "string" ? props.sessionId : "";
+        if (sessionId === "" && typeof Sessions.Routed === "function") {
+            try {
+                const routed = Sessions.Routed();
+                if (routed && typeof routed.id === "string") sessionId = routed.id;
+            } catch (err) { /* no routed session */ }
+        }
+        return view.Memo(
+            "mission-control-session-bar",
+            sessionBarVersion(props, sessionId),
+            () => buildSessionBar(view, props, sessionId)
+        );
+    }
+
+    function buildSessionBar(view, props, sessionId) {
+        const settings = readSettings();
+        const endpoint = parseServerUrl(settings.url);
+        const h = healthPresentation(health, endpoint);
+        const onPress = view.Handler(() => {
+            if (health.state === "invalid") openSettingsDialog();
+            else requestHealth();
+        });
+        const right = [];
+        right.push(
+            ui.iconButton({
+                key: "mission-control-settings",
+                icon: "settings-gear",
+                label: "Mission Control settings",
+                help: "Change server URL, API key, or env file",
+                variant: "ghost",
+                size: "small",
+                onPress: view.Handler(() => {
+                    openSettingsDialog();
+                }),
+            })
+        );
+        right.push(
+            ui.iconButton({
+                key: "mission-control-refresh",
+                icon: "refresh",
+                label: "Refresh Mission Control",
+                help: "Refresh server status, workspace state and activity",
+                variant: "ghost",
+                size: "small",
+                onPress: view.Handler(() => {
+                    refreshAll();
+                }),
+            })
+        );
+        // Two rows: status + actions on top, activity below (wrapping rather
+        // than truncating, so long live lines stay readable). Every sibling
+        // carries a stable key so the host updates nodes in place across
+        // redraws instead of recreating them (recreation is what flickered).
+        const topRow = [
+            ui.box(merge(DOT_STYLE, { fill: h.dot, key: "mission-control-status-dot" })),
+            ui.text(h.label, h.quiet ? SESSION_QUIET_STYLE : SESSION_MAIN_STYLE, { key: "mission-control-status-label" }),
+            ui.text(h.sub, merge(SUB_STYLE, { shrink: true, key: "mission-control-status-sub" })),
+            ui.spacer({ key: "mission-control-status-spacer" }),
+        ];
+        for (const node of right) topRow.push(node);
+        const rightChildren = [ui.row({ w: "full", align: "center", gap: 8, key: "mission-control-status-top" }, topRow)];
+        if (h.activity) {
+            rightChildren.push(
+                ui.text(
+                    h.activity,
+                    merge(SUB_STYLE, { color: "text-muted", noWrap: false, truncate: false, wrap: true, key: "mission-control-status-activity" })
+                )
+            );
+        }
+        // Left column: the main session's task checklist (✓ done, ● current,
+        // ○ pending) plus its running subagents, capped so the bar stays
+        // compact.
+        const sessionData = sessionTodos(sessionId);
+        const todos = sessionData.todos.length > 0 ? sessionData.todos : (sessionData.planned || []);
+        // Running subagents: prefer the session list (parentId link, the
+        // reliable source), fall back to running task calls in the messages.
+        const liveSubagents = [];
+        try {
+            const all = typeof Sessions.List === "function" ? Sessions.List() : [];
+            if (sessionId !== "" && Array.isArray(all)) {
+                for (const child of all) {
+                    if (child && child.parentId === sessionId && (child.busy === true || child.status === "busy")) {
+                        const type = textOf(child.agent) || "subagent";
+                        const description = snippetText(textOf(child.title), 48);
+                        if (!liveSubagents.some((s) => s.sessionId === child.id)) {
+                            liveSubagents.push({
+                                type, description, sessionId: child.id, usage: child.usage, cost: child.cost,
+                                model: [textOf(child.providerId), textOf(child.modelId)].filter(Boolean).join("/"),
+                                variant: textOf(child.variant),
+                            });
+                        }
+                    }
+                }
+            }
+        } catch (err) { /* session list unavailable */ }
+        const subagents = liveSubagents.length > 0 ? liveSubagents : sessionData.subagents;
+        const taskDone = todos.filter((t) => t.status === "completed").length;
+        // Image-2 style checklist rows: filled circle check for done,
+        // filled dot for current, empty ring for pending.
+        function checklistRow(status, text, key) {
+            const done = status === 'completed';
+            const active = status === 'in_progress' || status === 'running';
+            const icon = done
+                ? ui.col({ key: key + "-icon", w: 16, h: 16, radius: 8, fill: 'status-success', align: 'center', center: true }, [
+                    ui.text('✓', { key: key + "-icon-glyph", size: 10, weight: 'bold', color: 'bg-base', noWrap: true }),
+                ])
+                : ui.text(status === 'error' ? '✕' : active ? '●' : '○', {
+                    key: key + "-icon",
+                    size: 12,
+                    color: status === 'error' ? 'status-danger' : active ? 'status-info' : 'text-weaker',
+                    noWrap: true,
+                });
+            return ui.row(
+                {
+                    key: key,
+                    w: 'full', gap: 8, align: 'center',
+                    px: active ? 6 : 2, py: active ? 4 : 2, radius: 5,
+                    fill: active ? 'accent-subtle' : undefined,
+                },
+                [
+                    icon,
+                    ui.text(text, {
+                        key: key + "-label",
+                        size: 12,
+                        weight: active ? 'medium' : 'regular',
+                        color: done ? 'text-weaker' : 'text-base',
+                        truncate: true,
+                    }),
+                ]
+            );
+        }
+        const taskRows = todos.slice(0, 8).map((t, i) => checklistRow(t.status, t.content, "mission-control-task-" + i));
+        if (todos.length > 8) {
+            taskRows.push(ui.text('+' + (todos.length - 8) + ' more', { key: "mission-control-task-more", size: 10, color: 'text-faint', noWrap: true }));
+        }
+        const selectedSubagent = isRecord(tasksStore.Get()) && typeof tasksStore.Get().selected === 'string' ? tasksStore.Get().selected : '';
+        const subagentRows = subagents.map((sub, idx) => {
+            const detailed = selectedSubagent ? sub.sessionId === selectedSubagent : idx === 0;
+            const subKey = typeof sub.sessionId === 'string' && sub.sessionId !== '' ? sub.sessionId : 'idx-' + idx;
+            const headerKey = 'mission-control-subagent-' + subKey;
+            const header = ui.row(
+                {
+                    key: headerKey,
+                    w: 'full', gap: 7, align: 'center', cursor: 'pointer',
+                    onPress: view.Handler(() => {
+                        if (typeof sub.sessionId === 'string' && sub.sessionId !== '') {
+                            const current = isRecord(tasksStore.Get()) ? tasksStore.Get() : {};
+                            tasksStore.Set({ expanded: current.expanded === true, selected: sub.sessionId });
+                            changed.Fire();
+                        }
+                    }),
+                },
+                [
+                    ui.text('◐', { key: headerKey + '-glyph', size: 11, color: 'status-info', noWrap: true }),
+                    ui.text(sub.type, { key: headerKey + '-type', size: 11, weight: 'semibold', color: 'text-base', noWrap: true }),
+                    ui.text('— ' + sub.description, { key: headerKey + '-desc', size: 11, color: 'text-weak', truncate: true }),
+                    ui.col({ key: headerKey + '-grow', grow: 1 }),
+                    ui.icon(detailed ? 'chevron-down' : 'chevron-right', { key: headerKey + '-chevron', size: 12, color: 'text-muted' }),
+                ]
+            );
+            const rows = [header];
+            if (typeof sub.model === 'string' && sub.model !== '') {
+                rows.push(ui.text(sub.model + (sub.variant ? ' · ' + sub.variant : ''), { key: 'mission-control-sub-model-' + subKey, size: 10, color: 'text-faint', truncate: true }));
+            }
+            if (typeof sub.sessionId !== 'string' || sub.sessionId === '') return ui.col({ w: 'full', gap: 4, key: 'mission-control-subagent-row-' + subKey }, rows);
+            const childData = sessionTodos(sub.sessionId);
+            const planned = childData.todos.length > 0 ? childData.todos : (childData.planned || []);
+            const steps = childData.steps || [];
+            if (!detailed) {
+                // Compact: one status line (live tool, else step progress).
+                if (childData.activeTools.length > 0) {
+                    const tool = childData.activeTools[childData.activeTools.length - 1];
+                    rows.push(ui.text('◐ ' + tool.name + (tool.label ? ' — ' + tool.label : ''), { key: 'mission-control-sub-tool-' + subKey, size: 10, color: 'status-info', truncate: true }));
+                } else if (planned.length > 0) {
+                    const doneCount = planned.filter((t) => t.status === 'completed').length;
+                    rows.push(ui.text('Step ' + (doneCount + 1) + ' of ' + planned.length, { key: 'mission-control-sub-plan-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', noWrap: true }));
+                } else if (steps.length > 0) {
+                    rows.push(ui.text(steps.filter((s) => s.status === 'completed').length + '/' + steps.length + ' steps', { key: 'mission-control-sub-steps-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', noWrap: true }));
+                } else if (childData.lastText) {
+                    rows.push(ui.text('“' + childData.lastText + '”', { key: 'mission-control-sub-last-' + subKey, size: 10, color: 'text-weak', truncate: true }));
+                }
+                return ui.col({ w: 'full', gap: 4, key: 'mission-control-subagent-row-' + subKey }, rows);
+            }
+            if (planned.length > 0) {
+                const doneCount = planned.filter((t) => t.status === 'completed').length;
+                const current = planned.find((t) => t.status === 'in_progress') || planned.find((t) => t.status !== 'completed');
+                rows.push(ui.text('Step ' + (doneCount + 1) + ' of ' + planned.length + (current ? ' · ' + current.content : ' · done'), { key: 'mission-control-sub-plan-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', truncate: true }));
+                planned.slice(0, 8).forEach((t, i) => rows.push(checklistRow(t.status, t.content, 'mission-control-subtask-' + subKey + '-' + i)));
+                if (planned.length > 8) rows.push(ui.text('+' + (planned.length - 8) + ' more', { key: 'mission-control-subtask-more-' + subKey, size: 10, color: 'text-faint', noWrap: true }));
+            } else if (steps.length > 0) {
+                const doneCount = steps.filter((s) => s.status === 'completed').length;
+                rows.push(ui.text(doneCount + '/' + steps.length + ' steps', { key: 'mission-control-sub-steps-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', noWrap: true }));
+                steps.slice(-8).forEach((step, i) => rows.push(checklistRow(step.status, step.name + (step.label ? ' — ' + step.label : ''), 'mission-control-substep-' + subKey + '-' + i)));
+                if (steps.length > 8) rows.push(ui.text('+' + (steps.length - 8) + ' earlier', { key: 'mission-control-substeps-more-' + subKey, size: 10, color: 'text-faint', noWrap: true }));
+            } else if (childData.lastText) {
+                rows.push(ui.text('“' + childData.lastText + '”', { key: 'mission-control-sub-last-' + subKey, size: 11, color: 'text-weak', truncate: true }));
+            }
+            if (childData.activeTools.length > 0) {
+                const tool = childData.activeTools[childData.activeTools.length - 1];
+                rows.push(ui.text('◐ ' + tool.name + (tool.label ? ' — ' + tool.label : ''), { key: 'mission-control-sub-tool-' + subKey, size: 10, color: 'status-info', truncate: true }));
+            }
+            if (isRecord(sub.usage)) {
+                const parts = [];
+                if (finite(sub.usage.inputTokens) > 0) parts.push(compactTokens(sub.usage.inputTokens) + ' in');
+                if (finite(sub.usage.outputTokens) > 0) parts.push(compactTokens(sub.usage.outputTokens) + ' out');
+                if (finite(sub.cost) > 0) parts.push(fmtMoney(sub.cost));
+                if (parts.length > 0) rows.push(ui.text(parts.join(' · '), { key: 'mission-control-sub-usage-' + subKey, size: 10, color: 'text-weak', truncate: true }));
+            }
+            return ui.col({ w: 'full', gap: 4, key: 'mission-control-subagent-row-' + subKey }, rows);
+        });
+        const leftBody = [];
+        if (todos.length > 0) leftBody.push(...taskRows);
+        else if (subagents.length === 0) leftBody.push(ui.text('No tasks yet', { key: "mission-control-tasks-empty", size: 11, color: 'text-weaker', noWrap: true }));
+        leftBody.push(...subagentRows);
+        // Tasks get their own box on the far left, beside the status bar.
+        // Clicking its header expands it to show up to 8 planned-task rows
+        // per checklist (or all of them when fewer are planned).
+        const tasksExpanded = isRecord(tasksStore.Get()) && tasksStore.Get().expanded === true;
+        const summaryParts = [];
+        if (todos.length > 0) summaryParts.push(taskDone + "/" + todos.length + " tasks");
+        if (subagents.length > 0) summaryParts.push(subagents.length + " subagent" + (subagents.length === 1 ? "" : "s") + " running");
+        const collapsedBody = [
+            ui.text(summaryParts.length > 0 ? summaryParts.join(" · ") : "No tasks yet", {
+                key: "mission-control-tasks-summary",
+                size: 11, color: "text-weaker", truncate: true,
+            }),
+        ];
+        const tasksBox = ui.col(
+            {
+                key: "mission-control-tasks",
+                w: 380,
+                gap: 4,
+                pad: 8,
+                fill: "surface-1",
+                border: "border-weak",
+                radius: 10,
+                shrink: true,
+            },
+            [
+                ui.row(
+                    {
+                        key: "mission-control-tasks-header",
+                        w: "full", gap: 6, align: "center",
+                        cursor: "pointer",
+                        onPress: view.Handler(() => {
+                            const current = isRecord(tasksStore.Get()) && tasksStore.Get().expanded === true;
+                            tasksStore.Set({ expanded: !current });
+                            changed.Fire();
+                        }),
+                    },
+                    [
+                        ui.icon("checklist", { key: "mission-control-tasks-header-icon", size: 12, color: "text-muted" }),
+                        ui.text("Tasks", { key: "mission-control-tasks-header-label", size: 11, weight: "semibold", color: "text-muted" }),
+                        todos.length > 0
+                            ? ui.badge({ key: "mission-control-tasks-header-badge", text: taskDone + "/" + todos.length, variant: taskDone === todos.length ? "success" : "accent" })
+                            : null,
+                        ui.col({ key: "mission-control-tasks-header-grow", grow: 1 }),
+                        ui.icon(tasksExpanded ? "chevron-down" : "chevron-right", { key: "mission-control-tasks-header-chevron", size: 12, color: "text-muted" }),
+                    ]
+                ),
+                ...(tasksExpanded ? leftBody : collapsedBody),
+            ]
+        );
+        const propsOut = {
+            key: "mission-control-session",
+            grow: 1,
+            gap: 4,
+            pad: 8,
+            fill: "surface-1",
+            border: "border-weak",
+            radius: 10,
+            hover: "surface-2",
+            press: "surface-3",
+            cursor: "pointer",
+            role: "button",
+            help: h.help,
+            onPress: onPress,
+        };
+        // Stretch, not start: the tasks box and the status panel always share
+        // one height, so the collapsed tasks box reads as part of the same
+        // panel row instead of a short detached pill beside a taller panel.
+        return ui.row({ w: "full", gap: 8, align: "stretch" }, [tasksBox, ui.col(propsOut, rightChildren)]);
+    }
+
+    // composer.before draws the compact bar only in active sessions; the draft
+    // route keeps the full dashboard below the composer instead. Fall back to
+    // the current route when the host does not pass the draft flag.
+    function renderSessionSlot(view, props) {
+        let draft = props && typeof props.draft === "boolean" ? props.draft : null;
+        if (draft === null) {
+            try {
+                draft = App.Route().kind === "draft";
+            } catch (err) {
+                draft = false;
+            }
+        }
+        if (draft) return null;
+        return renderSessionBar(view, props);
+    }
+
+    function renderDashboard(view, props) {
+        const p = props || {};
+        let route = null;
+        try {
+            route = App.Route();
+        } catch (err) {
+            route = null;
+        }
+        const dir = resolveDirectory(p, route);
+        const serverKey = textOf(p.server);
+        const model = currentModel();
+        const agent = currentAgent();
+        const info = modelInfoFor(model);
+        const settings = readSettings();
+        const endpoint = parseServerUrl(settings.url);
+
+        let encodedDir = "";
+        if (dir !== "") {
+            try {
+                encodedDir = textOf(Server.EncodeUri(dir));
+            } catch (err) {
+                encodedDir = "";
+            }
+        }
+        const resVersion = String(tick.Version()) + ":" + dir;
+        const vcsRes =
+            dir !== "" && encodedDir !== ""
+                ? safeResource("/api/vcs?location[directory]=" + encodedDir, resVersion, serverKey)
+                : null;
+        const statusRes =
+            dir !== "" && encodedDir !== ""
+                ? safeResource("/api/vcs/status?location[directory]=" + encodedDir, resVersion, serverKey)
+                : null;
+        const statsRes = safeResource(STATS_PATH, String(tick.Version()), serverKey);
+
+        const modelKey = model
+            ? textOf(model.providerId) +
+              "/" +
+              textOf(model.modelId) +
+              "/" +
+              textOf(model.name) +
+              "/" +
+              textOf(model.variant)
+            : "";
+        let infoKey = "";
+        if (info) {
+            const limit = finite(info.contextLimit);
+            infoKey = limit !== null ? String(limit) : "";
+        }
+
+        const version = [
+            "mc8",
+            String(changed.Version()),
+            String(tick.Version()),
+            String(serverStore.Version()),
+            String(resourceGeneration(vcsRes)),
+            String(resourceGeneration(statusRes)),
+            String(resourceGeneration(statsRes)),
+            themeId(),
+            localeId(),
+            dir,
+            serverKey,
+            modelKey,
+            infoKey,
+            agent,
+        ].join("|");
+
+        return view.Memo("mission-control", version, () => {
+            const now = System.Now();
+            let offsetSeconds = 0;
+            try {
+                offsetSeconds = finite(System.UtcOffset(now));
+                if (offsetSeconds === null) offsetSeconds = 0;
+            } catch (err) {
+                offsetSeconds = 0;
+            }
+            const localDate = new Date(now + offsetSeconds * 1000);
+            const hour = localDate.getUTCHours();
+            const greeting = greetingForHour(hour);
+            const clockText = fmtDate(now, "time");
+            const greetingText = clockText !== "" ? greeting + " · " + clockText : greeting;
+
+            const headerLeft = ui.row(HEADER_LEFT, [
+                ui.row(ICON_CHIP, [ui.icon("window-analytics", { size: 14, color: "accent" })]),
+                ui.text("Mission Control", TITLE_STYLE),
+            ]);
+            const headerRight = ui.row(HEADER_RIGHT, [
+                ui.text(greetingText, GREETING_STYLE),
+                ui.iconButton({
+                    key: "mission-control-settings",
+                    icon: "settings-gear",
+                    label: "Mission Control settings",
+                    help: "Change server URL, API key, or env file",
+                    variant: "ghost",
+                    size: "small",
+                    onPress: view.Handler(() => {
+                        openSettingsDialog();
+                    }),
+                }),
+                ui.iconButton({
+                    key: "mission-control-refresh",
+                    icon: "refresh",
+                    label: "Refresh Mission Control",
+                    help: "Refresh server status, workspace state and activity",
+                    variant: "ghost",
+                    size: "small",
+                    onPress: view.Handler(() => {
+                        refreshAll();
+                    }),
+                }),
+            ]);
+
+            return ui.col(ROOT, [
+                ui.row(HEADER, [headerLeft, headerRight]),
+                ui.row(TILES, [
+                    routerTile(view, endpoint),
+                    modelTile(model, info, agent, statsRes),
+                    workspaceTile(view, dir, vcsRes, statusRes),
+                    activityTile(view, statsRes, now, offsetSeconds),
+                ]),
+            ]);
+        });
+    }
+
+    // ---- Settings dialog ------------------------------------------------------
+
+    function fieldGroup(label, control, hint, isError) {
+        const children = [ui.text(label, FIELD_LABEL), control];
+        if (hint) children.push(ui.text(hint, isError ? FIELD_ERROR : FIELD_HINT));
+        return ui.col(FIELD_GROUP, children);
+    }
+
+    function renderSettingsDialog(view) {
+        const version = [
+            "mc-settings-v2",
+            String(serverStore.Version()),
+            String(dialogChanged.Version()),
+            String(urlEditor.Version()),
+            String(apiKeyEditor.Version()),
+            String(envFileEditor.Version()),
+            String(envKeyEditor.Version()),
+            themeId(),
+            localeId(),
+        ].join("|");
+        return view.Memo("mission-control-settings", version, () => {
+            const err = serverUrlError(urlEditor.Text());
+            const keyErr = envFileEditor.Text().trim() !== "" ? envKeyError(envKeyEditor.Text()) : "";
+            return ui.col(DIALOG_ROOT, [
+                ui.dialogHeader({
+                    title: "Mission Control",
+                    description: "Generic OpenAI-compatible server connection and credentials",
+                }),
+                ui.box(DIALOG_DIVIDER),
+                ui.col(DIALOG_BODY, [
+                    fieldGroup(
+                        "SERVER URL",
+                        ui.field({
+                            key: "mission-control-settings-url",
+                            editor: urlEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            icon: "globe",
+                            placeholder: DEFAULT_SERVER_URL,
+                            invalid: err !== "",
+                        }),
+                        err !== ""
+                            ? err
+                            : "Base URL of an OpenAI-compatible API. Mission Control probes /v1/models.",
+                        err !== ""
+                    ),
+                    fieldGroup(
+                        "API KEY",
+                        ui.field({
+                            key: "mission-control-settings-key",
+                            editor: apiKeyEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            secure: true,
+                            icon: "lock",
+                            placeholder: "Optional raw bearer token",
+                        }),
+                        "Optional raw bearer token. Used when the env file field is empty."
+                    ),
+                    fieldGroup(
+                        "ENV FILE",
+                        ui.field({
+                            key: "mission-control-settings-env-file",
+                            editor: envFileEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            placeholder: "/home/.secrets/name.env",
+                        }),
+                        "Optional dotenv file at any full path, including outside the workspace. Absolute paths outside it require Desktop process access. When set, this takes precedence over the raw API key."
+                    ),
+                    fieldGroup(
+                        "ENV KEY NAME",
+                        ui.field({
+                            key: "mission-control-settings-env-key",
+                            editor: envKeyEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            placeholder: "API_KEY",
+                            invalid: keyErr !== "",
+                        }),
+                        keyErr !== ""
+                            ? keyErr
+                            : "Variable to read from the env file. Defaults to API_KEY.",
+                        keyErr !== ""
+                    ),
+                ]),
+                ui.row(DIALOG_FOOTER, [
+                    ui.spacer(),
+                    ui.button({
+                        key: "mission-control-settings-cancel",
+                        text: "Cancel",
+                        variant: "neutral",
+                        onPress: view.Handler(() => {
+                            Dialog.Close();
+                        }),
+                    }),
+                    ui.button({
+                        key: "mission-control-settings-save",
+                        text: "Save",
+                        variant: "contrast",
+                        disabled: err !== "" || keyErr !== "",
+                        onPress: view.Handler(() => {
+                            saveSettings();
+                        }),
+                    }),
+                ]),
+            ]);
+        });
+    }
+
+    ctx.AddSlot({
+        id: "draft-mission-control",
+        at: "new-session.composer.after",
+        order: 100,
+        render: (view, props) => renderDashboard(view, props),
+    });
+
+    ctx.AddSlot({
+        id: "composer-mission-control",
+        at: "composer.before",
+        order: 100,
+        render: (view, props) => renderSessionSlot(view, props),
+    });
+
+    ctx.AddSlot({
+        id: "home-mission-control",
+        at: "home.main",
+        order: 100,
+        render: (view, props) => renderDashboard(view, props),
+    });
+
+    ctx.AddDialog({
+        id: SETTINGS_DIALOG_ID,
+        title: "Mission Control",
+        size: "normal",
+        render: (view) => renderSettingsDialog(view),
+    });
+
+    ctx.AddSetting({
+        id: "server-connection",
+        title: "Server connection",
+        description: "OpenAI-compatible server URL with a raw API key or an env file at any full path",
+        keywords: "mission control openai server url api key env file credentials",
+        render: (view) =>
+            ui.button({
+                key: "mission-control-settings-configure",
+                text: "Configure…",
+                variant: "outline",
+                size: "small",
+                onPress: view.Handler(() => {
+                    openSettingsDialog();
+                }),
+            }),
+    });
+});

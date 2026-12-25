@@ -1,0 +1,287 @@
+# opencode-mission-control
+
+Mission Control is an OpenCode GUI plugin that adds a compact dashboard to the
+new-session (draft) screen and Home, and a compact status bar to active
+sessions. It reports the status of a generic OpenAI-compatible server, the
+active model and agent, workspace git state, and 7-day activity.
+
+The project folder / repository is named `opencode-mission-control` so the
+GitHub repository is obvious. The OpenCode plugin id remains `mission-control`
+(declared in `plugin.toml`); the repository name and the plugin id are
+independent.
+
+| | |
+|---|---|
+| Repository | `opencode-mission-control` |
+| Plugin id | `mission-control` (in `plugin.toml`) |
+| Version | 1.22.0 (GUI contract `1.22`) |
+| Capabilities | `network`, `process` (see [Capabilities](#capabilities)) |
+| Stores | `server` (connection settings), `tasks` (session-bar UI state) |
+| Dependencies | none — the host provides `@opencode/plugin` and `@opencode/ui` |
+
+The plugin is display-only: it never sends prompts, proxies chat requests, or
+changes model/server configuration. It only reads status.
+
+## What it shows
+
+### Dashboard (draft and Home routes)
+
+Four tiles under a header with a greeting, clock, settings button, and refresh
+button:
+
+| Tile | Contents |
+|---|---|
+| **OpenAI server** | Health of the configured server (see [Server status](#server-status)): model count, loaded models, context window, slots, KV cache, queue limits, live throughput, and — when the server exposes telemetry — GPU, RAM, and uptime. Click to re-check; opens the settings dialog when the URL is invalid. |
+| **Model** | The current composer model and agent, context/output limits, aggregated recorded usage for that model (steps, input/output tokens, cache-hit percentage), and whether the model is loaded on the server. |
+| **Workspace** | The current folder, git branch, working-tree state (clean / N changed / detached HEAD / not a git repository), and `+`/`−` line counts. Click to copy the folder path. |
+| **Activity** | A 7-day steps bar chart, today's and the week's totals, a streak badge, token summary (input / output / reasoning / cache), and the top model by steps. |
+
+Workspace and activity data come from the local OpenCode server
+(`/api/vcs`, `/api/vcs/status`, `/api/experimental/session/stats`).
+
+### Session bar (active sessions)
+
+- **Tasks box** (left, expandable; state persisted in the `tasks` store): the
+  main session's task checklist (✓ done, ● in progress, ○ pending) parsed from
+  `todowrite`-style tool events, planned steps, running subagents (with token
+  usage and cost), and the most recent active tool.
+- **Status** (right): the server status line plus settings and refresh buttons.
+
+Session task data is cached and refreshed at most every 4 seconds.
+
+## Installation
+
+This repository is the plugin source. It has no build step and no npm
+dependencies; `init.js` is loaded directly by the OpenCode host.
+
+### Install from this repository (local)
+
+Copy the repository folder into OpenCode's plugin directory. The example
+installs it under the OpenCode plugin id (`mission-control`), which is
+independent of the repository folder name (`opencode-mission-control`):
+
+```sh
+cp -r /path/to/opencode-mission-control ~/.config/opencode/plugins/mission-control
+```
+
+OpenCode discovers the plugin from that directory. Verify with:
+
+```sh
+opencode plugin list
+# ID               VERSION  SOURCE
+# mission-control  local    /home/<you>/.config/opencode/plugins/mission-control
+```
+
+Restart OpenCode (or start a new session) if the plugin does not appear.
+
+### Install from a published package
+
+`opencode plugin add <package>` installs a plugin from an npm registry or Git
+specifier and adds it to the global configuration. The package entry point is
+declared in `package.json` (`"./gui-experimental"` → `./plugin.toml`), which
+carries the plugin id, version, contract, capabilities, and store declarations.
+
+## Configuration
+
+Open the settings dialog from the gear button on the dashboard/session bar, or
+from OpenCode's settings under **Server connection → Configure…**.
+
+| Field | Purpose |
+|---|---|
+| **SERVER URL** | Base URL of the OpenAI-compatible API. Default `http://127.0.0.1:8080/v1`. |
+| **API KEY** | Optional raw bearer token. Used only when the env-file field is empty. |
+| **ENV FILE** | Optional dotenv file at any full path. Takes precedence over the raw API key. |
+| **ENV KEY NAME** | Variable to read from the env file. Defaults to `API_KEY`. |
+
+Settings are persisted in the plugin's `server` store
+(`{ url, apiKey, envFile, envKey }`) in OpenCode's local storage on your
+machine. Saving re-probes the server immediately.
+
+### Server URL
+
+- Must be an `http://` or `https://` URL; a missing scheme is prepended as
+  `http://`. Spaces are rejected.
+- URLs containing userinfo (`user:password@host`) are **rejected** —
+  credentials must never be embedded in the URL.
+- Trailing slashes and a trailing `/chat/completions` are stripped. An empty
+  path is treated as `/v1`.
+- The plugin probes `GET <base>/models` (or the base itself when its path
+  already ends in `/models`).
+
+### Credentials
+
+**Precedence:** the env file wins over the raw API key. If an env file is
+configured but cannot be read, or the variable is missing, Mission Control
+reports a credential error ("Check API key") instead of silently falling back
+to the raw key.
+
+**Raw API key** — an optional bearer token, entered into a masked field. It is
+stored in the plugin store and sent only as an `Authorization: Bearer` header
+to the configured server URL. Legacy `{env:NAME}` references are rejected with
+a message pointing to the env-file option.
+
+**Env file** — a dotenv-style file at any full path:
+
+- Relative paths and absolute paths inside the workspace are read through the
+  workspace API.
+- Absolute paths outside the workspace fall back to the host process reader
+  (`head -c` on Linux/macOS; a capped PowerShell read on Windows, with the
+  path passed through the child environment, never interpolated into a command
+  string). This fallback **fails closed**: it is only allowed when the local
+  OpenCode Desktop server is confirmed (`Server.IsLocal() === true`) and the
+  Process service is available. Otherwise the read fails with an explicit
+  error — use a workspace env file or a raw API key instead. A workspace read
+  error never suppresses this fallback.
+- Reads are bounded: 5-second process timeout and a 1 MiB size cap.
+- Parsing is text-only — the file is **not executed** and values are **not
+  expanded** (`$VAR`, `$(...)`, backticks are literal). `export` prefixes,
+  single/double quotes, and `#` comments are handled; the last occurrence of
+  the variable wins.
+
+**Env key name** — the variable to read from the env file. Defaults to
+`API_KEY`; must match `[A-Za-z_][A-Za-z0-9_]*`.
+
+Example env file:
+
+```sh
+# ~/.secrets/llama.env
+API_KEY="sk-..."
+```
+
+## Server status
+
+The server tile polls `GET <base>/models` (2-second per-request timeout,
+4.5-second overall deadline) and shows one of these states:
+
+| State | Meaning |
+|---|---|
+| **Online** | Model list received. Shows model count, loaded models, context, and telemetry details. |
+| **Checking…** | Initial or in-flight probe. |
+| **Offline** | Server unreachable within the deadline. |
+| **Check URL** | The URL is invalid, or the server did not return an OpenAI model list. |
+| **Auth error** | HTTP 401/403 from the models probe — add or fix the API key / env file. |
+| **Error** | Any other HTTP error from the models probe. |
+| **Check API key** | The configured credential could not be resolved (env file unreadable or variable missing). |
+
+Polling runs every 15 seconds while a dashboard route is visible and every 45
+seconds otherwise; the UI ticks every 30/60 seconds respectively.
+
+## Telemetry endpoints (optional)
+
+Only after the models probe succeeds, Mission Control fetches three optional
+endpoints in parallel to enrich the display. They are pure enrichment:
+failures never turn a healthy server offline.
+
+| Endpoint | Auth | Adds |
+|---|---|---|
+| `GET <origin>/health` | no | service name, vision flag, API-key-required flag, loaded model(s), max context, queue limits, swap/startup state, message |
+| `GET <origin>/v1/status` | bearer | uptime, engine version, concurrency (running/queued/serving/preempted), request activity, last-request timings, GPU and RAM |
+| `GET <origin>/metrics` | bearer | live state (idle/reading/generating), token throughput, slot usage, KV cache usage, request/token totals, best decode/prefill rates |
+
+`<origin>` is the scheme + authority of the configured URL (independent of any
+base path). Field names are matched best-effort across common aliases; unknown
+fields are ignored, so servers that do not implement these endpoints simply
+show no extra detail.
+
+Each poll commits the models-only result first and the enriched result once
+the optional endpoints land. The panel retains the previous enriched
+presentation while enrichment is in flight, so delayed telemetry never flashes
+a reduced or empty pill; a commit always carries the complete result, and
+telemetry the server stops exposing is removed on the next poll.
+
+## Capabilities
+
+Declared in `plugin.toml`:
+
+- **`network`** — outbound HTTP GETs to the configured server URL (models,
+  health, status, metrics) and reads from the local OpenCode server API
+  (VCS, session stats, session messages) via the host services.
+- **`process`** — used *only* to read env files at absolute paths outside the
+  workspace (see [Env file](#credentials)). The fallback fails closed when the
+  local server or process access is unavailable.
+
+## Limitations
+
+- **OpenAI-compatible servers only.** The plugin probes a model list; it does
+  not proxy or validate chat completions.
+- **Telemetry is optional and server-specific.** `/health`, `/v1/status`, and
+  `/metrics` are conventions, not a standard; missing or differently shaped
+  payloads simply contribute no detail.
+- **Env-file parsing is deliberately minimal.** No execution, no variable
+  expansion, no multi-line values. Complex dotenv files may not parse as
+  expected; keep secret files simple (`KEY=value`).
+- **Absolute-path env reads require the local Desktop server** with allowed
+  process access. Remote or headless setups must use a workspace env file or
+  the raw API key; the plugin fails closed rather than reading elsewhere.
+- **Env-file reads are capped** at 1 MiB with a 5-second timeout.
+- **One server at a time.** The settings describe a single URL with a single
+  credential source.
+- **Workspace/activity data depends on the local OpenCode server API** being
+  available; tiles degrade gracefully when it is not.
+- **Experimental GUI contract.** The plugin targets contract `1.22` and the
+  experimental window API; layout and services may change between OpenCode
+  versions.
+
+## Repository layout
+
+```
+opencode-mission-control/
+├── init.js        # the plugin (CommonJS, loaded by the OpenCode host)
+├── plugin.toml    # plugin manifest: id, version, contract, capabilities, stores
+├── package.json   # package metadata; exports ./gui-experimental → plugin.toml
+├── README.md      # this file
+├── docs/
+│   └── SECURITY.md
+└── tests/
+    └── mission-control-telemetry.test.cjs
+```
+
+## Development and testing
+
+There is no build step. From the repository root:
+
+```sh
+# Syntax-check the plugin
+node --check init.js
+
+# Run the mocked telemetry validation (pass the plugin file as the argument)
+node tests/mission-control-telemetry.test.cjs init.js
+```
+
+The telemetry test loads `init.js`, mocks the OpenCode host services, and
+validates the server-probe and telemetry behavior without a running server. On
+success it prints `Mission Control telemetry mocked validation passed: <path>`;
+a failing assertion exits with a non-zero status.
+
+## GitHub repository
+
+The project is intended to be published on GitHub as **opencode-mission-control**
+(the `opencode-` prefix makes the repository obvious). No GitHub repository has
+been created or published from this folder yet; the metadata below is the
+recommended setup for when it is.
+
+- **Repository name:** `opencode-mission-control`
+- **About (short):** OpenCode GUI plugin: a dashboard for OpenAI-compatible
+  server status, the active model and agent, workspace git state, and 7-day
+  activity.
+- **Description (longer):** Mission Control is an OpenCode GUI plugin that adds
+  a dashboard to the new-session and Home screens and a compact status bar to
+  active sessions. It probes any OpenAI-compatible server (model list plus
+  optional `/health`, `/v1/status`, and `/metrics` telemetry), shows the active
+  model and agent, workspace git state, and 7-day activity, and reads
+  credentials from a raw API key or a dotenv file at any full path. It is
+  read-only: it never proxies chat requests or changes configuration.
+- **Topics:** `opencode`, `opencode-plugin`, `gui-plugin`, `mission-control`,
+  `openai-compatible`, `dashboard`, `telemetry`, `dotenv`, `local-ai`,
+  `developer-tools`
+
+## Security
+
+No real credentials belong in this repository or anywhere in its history.
+Connection settings (including the API key and env-file path) live in
+OpenCode's local plugin store on your machine, never in repo files. Keep env
+files containing secrets outside the repository tree.
+
+See [docs/SECURITY.md](docs/SECURITY.md) for the full security posture: URL
+validation, credential handling, env-file read bounds, and the fail-closed
+process fallback.
