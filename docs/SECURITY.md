@@ -189,6 +189,17 @@ server. Its security rules mirror the above:
   privilege already.
 - **Plain HTTP on private networks** is cleartext by design for local
   servers; keep the server on a trusted LAN.
+- **Workspace `ReadFileAsync` materialization.** The host workspace read has
+  no size parameter, so for relative paths (and as the fallback for absolute
+  ones) the whole file is materialized before the plugin can enforce the 1 MiB
+  cap; oversized text is still rejected and never parsed. Absolute paths
+  prefer the bounded `head -c` / PowerShell reader when the local Desktop
+  server allows it, which stops at the cap inside the child.
+- **Resolved-credential cache.** Successful `resolveApiKey()` results are
+  cached for 15 seconds, keyed by URL/env-file/env-key/plaintext-key and
+  cleared on any settings change, so a 2 s probe does not re-read env files
+  (or respawn the bounded reader) every poll. Errors are never cached, and
+  an external edit to an env file can take up to the TTL to take effect.
 - **Non-secret settings** (URL, env-file path) remain in the plaintext
   plugin store; they carry no credential material themselves.
 

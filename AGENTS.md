@@ -8,8 +8,9 @@ was verified against the code; `init.js` is the source of truth.
 - **Mission Control** is an OpenCode GUI plugin: a read-only dashboard (new-session
   and Home routes) plus a compact status bar (active sessions).
 - The repository folder is `opencode-mission-control`; the OpenCode plugin id in
-  `plugin.toml` is `mission-control`. The two are independent — **never rename
-  the plugin id**.
+  `plugin.toml` is `opencode-mission-control`. The rename from `mission-control`
+  to match the repository name was made canonical on `main` in 1.23.0 — do not
+  rename the plugin id back without updating `BASALT.md` and the README first.
 - On a user machine the plugin is installed at
   `~/.config/opencode/plugins/opencode-mission-control` (folder name follows the
   repository; the id still comes from `plugin.toml`).
@@ -50,6 +51,17 @@ Full threat model: `docs/SECURITY.md`. These review fixes must survive any edit:
   parse time (`parseServerUrl` returns `null`).
 - Any `ReadFileAsync` result carrying `error` is a failure before its text is
   accepted; a denied read never becomes partial content.
+- `saveSettings()` writes/deletes the OS keyring entry **before**
+  `serverStore.Set()`: a failed secret operation aborts the save with nothing
+  committed, so a probe never sees a new URL with a stale credential.
+- `resolveApiKey()` caches successful resolves for 15 s keyed by
+  url/envFile/envKey/apiKey, cleared on any `serverStore` change; errors are
+  never cached, and a keyring read error fails closed instead of falling back
+  to a legacy plaintext key.
+- Warning thresholds come from `readSettings()` (defaults 85 °C / 95 % /
+  90 % / 4), never hardcoded in `healthWarnings()`.
+- `sessionTodosCache` is capped (oldest evicted) and `tasksBoxVersion()` keys
+  only the visible session plus its children.
 
 ## Render-stability invariants (flicker fixes)
 

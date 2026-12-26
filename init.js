@@ -16,6 +16,25 @@ const LOAD_TIMEOUT_SECONDS = 180;
 const BENCH_TIMEOUT_SECONDS = 600;
 const OFFLINE_BACKOFF_MAX_SECONDS = 30;
 const PERF_HISTORY_MAX = 20;
+const DEFAULT_GPU_TEMP_THRESHOLD_C = 85;
+const MIN_GPU_TEMP_THRESHOLD_C = 40;
+const MAX_GPU_TEMP_THRESHOLD_C = 100;
+const DEFAULT_VRAM_THRESHOLD_PERCENT = 95;
+const MIN_PERCENT_THRESHOLD = 1;
+const MAX_PERCENT_THRESHOLD = 100;
+const DEFAULT_KV_THRESHOLD_PERCENT = 90;
+const DEFAULT_QUEUE_THRESHOLD = 4;
+const MIN_QUEUE_THRESHOLD = 1;
+const MAX_QUEUE_THRESHOLD = 100;
+// Resolved credentials (env-file reads spawn a bounded process for
+// outside-workspace paths) are cached briefly so a 2s probe does not
+// re-read the file every time. The cache is keyed by the credential inputs
+// and cleared whenever settings change.
+const CREDENTIAL_CACHE_TTL_MS = 15000;
+// Upper bound on cached session-task entries; the oldest entries are
+// evicted so a long session with many children cannot grow the Map
+// without limit.
+const SESSION_TODOS_CACHE_MAX = 24;
 const STATS_PATH = "/api/experimental/session/stats?tools=none";
 const DEFAULT_POLL_INTERVAL_SECONDS = 2;
 const DEFAULT_POLL_BACKGROUND_INTERVAL_SECONDS = 15;
@@ -171,6 +190,14 @@ function intervalSetting(value, fallback, min, max) {
 
 function intervalError(raw, min, max) {
     const message = "Enter a number between " + min + " and " + max + " seconds.";
+    if (typeof raw !== "string" || raw.trim() === "") return message;
+    const n = finite(raw.trim());
+    if (n === null || n < min || n > max) return message;
+    return "";
+}
+
+function thresholdError(raw, min, max, unit) {
+    const message = "Enter a number between " + min + " and " + max + " " + unit + ".";
     if (typeof raw !== "string" || raw.trim() === "") return message;
     const n = finite(raw.trim());
     if (n === null || n < min || n > max) return message;
@@ -374,12 +401,18 @@ function parseAuthority(authority) {
         if (rest !== "") {
             if (rest.charAt(0) !== ":") return null;
             port = rest.slice(1);
+            if (port === "") return null;
         }
     } else {
-        const colon = host.lastIndexOf(":");
+        // Unbracketed hosts may carry at most one colon (host:port). A second
+        // colon is an unbracketed IPv6 literal (e.g. ::1), which must be
+        // written [::1]; accepting it here would build an invalid origin.
+        const colon = host.indexOf(":");
         if (colon >= 0) {
+            if (colon !== host.lastIndexOf(":")) return null;
             port = host.slice(colon + 1);
             host = host.slice(0, colon);
+            if (port === "") return null;
         }
     }
     if (host === "") return null;
@@ -421,6 +454,10 @@ function parseServerUrl(raw) {
     const base = scheme + "://" + authority + path;
     const origin = scheme + "://" + authority;
     const apiRoot = path === "" || path === "/" ? base + "/v1" : base;
+    // Write endpoints live beside the API root, not under a trailing
+    // /models segment: a base ending in /models must map to /v1/load,
+    // not /v1/models/load.
+    const apiBase = /\/models$/i.test(apiRoot) ? apiRoot.replace(/\/models$/i, "") : apiRoot;
     const modelsUrl = /\/models$/i.test(apiRoot) ? apiRoot : apiRoot + "/models";
     return {
         raw: normalized,
@@ -432,11 +469,9 @@ function parseServerUrl(raw) {
         healthUrl: origin + "/health",
         statusUrl: origin + "/v1/status",
         metricsUrl: origin + "/metrics",
-        loadUrl: apiRoot + "/load",
-        unloadUrl: apiRoot + "/unload",
-        chatUrl: /\/models$/i.test(apiRoot)
-            ? apiRoot.replace(/\/models$/i, "") + "/chat/completions"
-            : apiRoot + "/chat/completions",
+        loadUrl: apiBase + "/load",
+        unloadUrl: apiBase + "/unload",
+        chatUrl: apiBase + "/chat/completions",
     };
 }
 
@@ -515,6 +550,10 @@ module.exports = plugin.defineWindow((ctx) => {
     const envKeyEditor = ctx.CreateEditor("API_KEY");
     const pollIntervalEditor = ctx.CreateEditor(String(DEFAULT_POLL_INTERVAL_SECONDS));
     const pollBackgroundIntervalEditor = ctx.CreateEditor(String(DEFAULT_POLL_BACKGROUND_INTERVAL_SECONDS));
+    const gpuTempThresholdEditor = ctx.CreateEditor(String(DEFAULT_GPU_TEMP_THRESHOLD_C));
+    const vramThresholdEditor = ctx.CreateEditor(String(DEFAULT_VRAM_THRESHOLD_PERCENT));
+    const kvThresholdEditor = ctx.CreateEditor(String(DEFAULT_KV_THRESHOLD_PERCENT));
+    const queueThresholdEditor = ctx.CreateEditor(String(DEFAULT_QUEUE_THRESHOLD));
     const tasksStore = Store.Value("tasks", { expanded: false, selected: "" });
     const serverStore = Store.Value(SETTINGS_STORE, {
         url: DEFAULT_SERVER_URL,
@@ -530,8 +569,15 @@ module.exports = plugin.defineWindow((ctx) => {
         offlineBackoff: true,
         showModelControls: true,
         showBench: true,
+        gpuTempThresholdC: DEFAULT_GPU_TEMP_THRESHOLD_C,
+        vramThresholdPercent: DEFAULT_VRAM_THRESHOLD_PERCENT,
+        kvThresholdPercent: DEFAULT_KV_THRESHOLD_PERCENT,
+        queueThreshold: DEFAULT_QUEUE_THRESHOLD,
     });
     const benchStore = Store.Value("bench", { runs: [] });
+    // Persisted perf-history ring buffer, keyed by server URL so a restore
+    // never replays another server's samples. Shape: { url, samples }.
+    const perfStore = Store.Value("perf", { url: "", samples: [] });
 
     let disposed = false;
     let health = { key: "checking", state: "checking" };
@@ -551,6 +597,8 @@ module.exports = plugin.defineWindow((ctx) => {
     let lastVcsCache = null; // { dir, serverKey, vcs, status }
     let dashboardServerKey = ""; // server identity of the last dashboard render
     let perfHistory = [];
+    let perfHistoryUrl = "";
+    let credentialCache = null; // { key, value, at } for successful resolves
     let offlineStreak = 0;
     let activeWarningIds = new Set();
     let featureDraft = null;
@@ -658,6 +706,30 @@ module.exports = plugin.defineWindow((ctx) => {
             offlineBackoff: obj.offlineBackoff !== false,
             showModelControls: obj.showModelControls !== false,
             showBench: obj.showBench !== false,
+            gpuTempThresholdC: intervalSetting(
+                obj.gpuTempThresholdC,
+                DEFAULT_GPU_TEMP_THRESHOLD_C,
+                MIN_GPU_TEMP_THRESHOLD_C,
+                MAX_GPU_TEMP_THRESHOLD_C
+            ),
+            vramThresholdPercent: intervalSetting(
+                obj.vramThresholdPercent,
+                DEFAULT_VRAM_THRESHOLD_PERCENT,
+                MIN_PERCENT_THRESHOLD,
+                MAX_PERCENT_THRESHOLD
+            ),
+            kvThresholdPercent: intervalSetting(
+                obj.kvThresholdPercent,
+                DEFAULT_KV_THRESHOLD_PERCENT,
+                MIN_PERCENT_THRESHOLD,
+                MAX_PERCENT_THRESHOLD
+            ),
+            queueThreshold: intervalSetting(
+                obj.queueThreshold,
+                DEFAULT_QUEUE_THRESHOLD,
+                MIN_QUEUE_THRESHOLD,
+                MAX_QUEUE_THRESHOLD
+            ),
         };
     }
 
@@ -684,13 +756,27 @@ module.exports = plugin.defineWindow((ctx) => {
         if (pollBackgroundIntervalEditor.Text() !== String(s.pollBackgroundIntervalSeconds)) {
             pollBackgroundIntervalEditor.SetText(String(s.pollBackgroundIntervalSeconds));
         }
+        if (gpuTempThresholdEditor.Text() !== String(s.gpuTempThresholdC)) {
+            gpuTempThresholdEditor.SetText(String(s.gpuTempThresholdC));
+        }
+        if (vramThresholdEditor.Text() !== String(s.vramThresholdPercent)) {
+            vramThresholdEditor.SetText(String(s.vramThresholdPercent));
+        }
+        if (kvThresholdEditor.Text() !== String(s.kvThresholdPercent)) {
+            kvThresholdEditor.SetText(String(s.kvThresholdPercent));
+        }
+        if (queueThresholdEditor.Text() !== String(s.queueThreshold)) {
+            queueThresholdEditor.SetText(String(s.queueThreshold));
+        }
     }
 
     // The raw key lives in the OS keyring, not the store, so load it into
     // the editor asynchronously when the dialog opens.
     async function loadApiKeyIntoEditor() {
-        const value = await readSecretApiKey();
-        if (value !== null && value !== apiKeyEditor.Text()) apiKeyEditor.SetText(value);
+        const secret = await readSecretApiKey();
+        if (secret.error === "" && secret.value !== null && secret.value !== apiKeyEditor.Text()) {
+            apiKeyEditor.SetText(secret.value);
+        }
     }
 
     function openSettingsDialog() {
@@ -712,6 +798,10 @@ module.exports = plugin.defineWindow((ctx) => {
         const envFile = envFileEditor.Text().trim();
         const pollIntervalRaw = pollIntervalEditor.Text();
         const pollBackgroundIntervalRaw = pollBackgroundIntervalEditor.Text();
+        const gpuTempThresholdRaw = gpuTempThresholdEditor.Text();
+        const vramThresholdRaw = vramThresholdEditor.Text();
+        const kvThresholdRaw = kvThresholdEditor.Text();
+        const queueThresholdRaw = queueThresholdEditor.Text();
         const keyError = envFile !== "" ? envKeyError(rawEnvKey) : apiKeyError(apiKeyEditor.Text().trim());
         const pollIntervalErrorText = intervalError(pollIntervalRaw, MIN_POLL_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS);
         const pollBackgroundIntervalErrorText = intervalError(
@@ -719,11 +809,24 @@ module.exports = plugin.defineWindow((ctx) => {
             MIN_POLL_BACKGROUND_INTERVAL_SECONDS,
             MAX_POLL_BACKGROUND_INTERVAL_SECONDS
         );
+        const gpuTempThresholdErrorText = thresholdError(
+            gpuTempThresholdRaw,
+            MIN_GPU_TEMP_THRESHOLD_C,
+            MAX_GPU_TEMP_THRESHOLD_C,
+            "°C"
+        );
+        const vramThresholdErrorText = thresholdError(vramThresholdRaw, MIN_PERCENT_THRESHOLD, MAX_PERCENT_THRESHOLD, "%");
+        const kvThresholdErrorText = thresholdError(kvThresholdRaw, MIN_PERCENT_THRESHOLD, MAX_PERCENT_THRESHOLD, "%");
+        const queueThresholdErrorText = thresholdError(queueThresholdRaw, MIN_QUEUE_THRESHOLD, MAX_QUEUE_THRESHOLD, "queued requests");
         if (
             serverUrlError(rawUrl) !== "" ||
             keyError !== "" ||
             pollIntervalErrorText !== "" ||
-            pollBackgroundIntervalErrorText !== ""
+            pollBackgroundIntervalErrorText !== "" ||
+            gpuTempThresholdErrorText !== "" ||
+            vramThresholdErrorText !== "" ||
+            kvThresholdErrorText !== "" ||
+            queueThresholdErrorText !== ""
         ) {
             dialogChanged.Fire();
             return false;
@@ -755,6 +858,30 @@ module.exports = plugin.defineWindow((ctx) => {
             offlineBackoff: !featureDraft || featureDraft.offlineBackoff !== false,
             showModelControls: !featureDraft || featureDraft.showModelControls !== false,
             showBench: !featureDraft || featureDraft.showBench !== false,
+            gpuTempThresholdC: intervalSetting(
+                gpuTempThresholdRaw,
+                DEFAULT_GPU_TEMP_THRESHOLD_C,
+                MIN_GPU_TEMP_THRESHOLD_C,
+                MAX_GPU_TEMP_THRESHOLD_C
+            ),
+            vramThresholdPercent: intervalSetting(
+                vramThresholdRaw,
+                DEFAULT_VRAM_THRESHOLD_PERCENT,
+                MIN_PERCENT_THRESHOLD,
+                MAX_PERCENT_THRESHOLD
+            ),
+            kvThresholdPercent: intervalSetting(
+                kvThresholdRaw,
+                DEFAULT_KV_THRESHOLD_PERCENT,
+                MIN_PERCENT_THRESHOLD,
+                MAX_PERCENT_THRESHOLD
+            ),
+            queueThreshold: intervalSetting(
+                queueThresholdRaw,
+                DEFAULT_QUEUE_THRESHOLD,
+                MIN_QUEUE_THRESHOLD,
+                MAX_QUEUE_THRESHOLD
+            ),
         };
         const previous = readSettings();
         const same =
@@ -769,7 +896,28 @@ module.exports = plugin.defineWindow((ctx) => {
             previous.showModelsButton === next.showModelsButton &&
             previous.offlineBackoff === next.offlineBackoff &&
             previous.showModelControls === next.showModelControls &&
-            previous.showBench === next.showBench;
+            previous.showBench === next.showBench &&
+            previous.gpuTempThresholdC === next.gpuTempThresholdC &&
+            previous.vramThresholdPercent === next.vramThresholdPercent &&
+            previous.kvThresholdPercent === next.kvThresholdPercent &&
+            previous.queueThreshold === next.queueThreshold;
+        // Update the keyring BEFORE committing the store: Store.Set fires
+        // Changed and can start a health probe immediately, and a probe
+        // must never see the new URL with the old credential (or no
+        // credential) because the secret write failed. On secret failure
+        // nothing is committed and the dialog stays open for correction.
+        if (secretsAvailable()) {
+            if (apiKey === "") {
+                if (!(await deleteSecretApiKey())) {
+                    Toast.Error("Could not save API key", "The OS keyring rejected deleting the key; settings were not saved");
+                    return false;
+                }
+            } else if (!(await writeSecretApiKey(apiKey))) {
+                // Fail closed: the key was not stored anywhere.
+                Toast.Error("Could not save API key", "The OS keyring rejected the key; it was not stored");
+                return false;
+            }
+        }
         try {
             Dialog.Close();
         } catch (err) {
@@ -781,14 +929,14 @@ module.exports = plugin.defineWindow((ctx) => {
             Toast.Error("Could not save settings", messageOf(err));
             return false;
         }
-        if (secretsAvailable()) {
-            if (apiKey === "") {
-                await deleteSecretApiKey();
-            } else if (!(await writeSecretApiKey(apiKey))) {
-                // Fail closed: the key was not stored anywhere.
-                Toast.Error("Could not save API key", "The OS keyring rejected the key; it was not stored");
-                return false;
-            }
+        if (!next.showPerfHistory) {
+            // Turning perf history off discards the persisted samples too,
+            // so re-enabling it later starts from fresh data.
+            perfHistory = [];
+            perfHistoryUrl = "";
+            try {
+                perfStore.Set({ url: next.url, samples: [] });
+            } catch (err) { /* persisted history is best-effort */ }
         }
         const endpoint = parseServerUrl(next.url);
         Toast.Success("Server settings saved", endpoint ? endpoint.host : next.url);
@@ -973,12 +1121,12 @@ module.exports = plugin.defineWindow((ctx) => {
                     state: "online",
                     summary: summary,
                     modelCount: count,
-                    modelNames: names.slice(0, 8),
+                    modelNames: names,
                     probe: "/v1/models",
                 };
-                if (loaded.length > 0) out.loadedNames = loaded.slice(0, 8);
+                if (loaded.length > 0) out.loadedNames = loaded;
                 if (modelStatusKnown) out.modelStatusKnown = true;
-                if (details.length > 0) out.modelDetails = details.slice(0, 8);
+                if (details.length > 0) out.modelDetails = details;
                 return out;
             }
             return { state: "invalid", kind: "api", probe: "/v1/models" };
@@ -1057,7 +1205,8 @@ module.exports = plugin.defineWindow((ctx) => {
             isRecord(data.last_timings) ||
             isRecord(data.machine) ||
             isRecord(data.gpu) ||
-            isRecord(data.ram)
+            isRecord(data.ram) ||
+            isRecord(data.engine)
         );
     }
 
@@ -1069,6 +1218,8 @@ module.exports = plugin.defineWindow((ctx) => {
             isRecord(data.kv) ||
             isRecord(data.totals) ||
             isRecord(data.best) ||
+            isRecord(data.engine) ||
+            isRecord(data.hardware) ||
             textOf(data.state) !== ""
         ) return true;
         return false;
@@ -1277,13 +1428,17 @@ module.exports = plugin.defineWindow((ctx) => {
             typeof svc.DeleteAsync === "function";
     }
 
+    // Returns { value, error }: value is the stored key, or null when no
+    // key is stored. A keyring failure is reported via error instead of
+    // being collapsed into null, so callers fail closed rather than falling
+    // back to a stale legacy plaintext key.
     async function readSecretApiKey() {
-        if (!secretsAvailable()) return null;
+        if (!secretsAvailable()) return { value: null, error: "" };
         try {
             const value = await getSecretsService().GetAsync(API_KEY_SECRET_KEY);
-            return typeof value === "string" ? value : null;
+            return { value: typeof value === "string" ? value : null, error: "" };
         } catch (err) {
-            return null;
+            return { value: null, error: "Could not read the saved API key from the OS keyring" };
         }
     }
 
@@ -1297,11 +1452,11 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     async function deleteSecretApiKey() {
-        if (!secretsAvailable()) return;
+        if (!secretsAvailable()) return true;
         try {
-            await getSecretsService().DeleteAsync(API_KEY_SECRET_KEY);
+            return (await getSecretsService().DeleteAsync(API_KEY_SECRET_KEY)) !== false;
         } catch (err) {
-            // Best effort: a stale keyring entry is overwritten on next save.
+            return false;
         }
     }
 
@@ -1417,12 +1572,17 @@ module.exports = plugin.defineWindow((ctx) => {
 
     async function readEnvFileText(path) {
         if (isAbsoluteEnvPath(path)) {
-            // Workspace.ReadFileAsync is confined to the workspace. Try it for compatibility,
-            // then use the desktop process reader for an absolute path outside that boundary.
+            // Prefer the bounded process reader when it is available: it
+            // stops at ENV_FILE_MAX_CHARS + 1 inside the child, whereas
+            // Workspace.ReadFileAsync materializes the whole file before
+            // the plugin can check its length. Fall back to the workspace
+            // read (with the same post-return length check) when the
+            // process reader cannot run.
+            const bounded = await readEnvFileWithProcess(path);
+            if (bounded.error === "") return bounded;
             try {
                 const result = await Workspace.ReadFileAsync(path);
-                // Any result.error is a failure, even when text is present; fall through
-                // to the bounded process reader instead of accepting a denied read.
+                // Any result.error is a failure, even when text is present.
                 if (result && typeof result.text === "string" && !result.error) {
                     if (result.text.length > ENV_FILE_MAX_CHARS) {
                         return { text: "", error: "Env file is too large to read: " + path };
@@ -1430,9 +1590,9 @@ module.exports = plugin.defineWindow((ctx) => {
                     return { text: result.text, error: "" };
                 }
             } catch (err) {
-                // The process fallback below handles paths outside the workspace.
+                // The bounded reader's error is more specific.
             }
-            return readEnvFileWithProcess(path);
+            return bounded;
         }
         try {
             const result = await Workspace.ReadFileAsync(path);
@@ -1449,6 +1609,22 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     async function resolveApiKey(settings) {
+        // Successful resolves only: errors are not cached, so a transient
+        // env-file or keyring failure is retried on the next probe.
+        const cacheKey = JSON.stringify([
+            textOf(settings.url),
+            textOf(settings.envFile),
+            textOf(settings.envKey),
+            textOf(settings.apiKey),
+        ]);
+        if (
+            credentialCache &&
+            credentialCache.key === cacheKey &&
+            Date.now() - credentialCache.at <= CREDENTIAL_CACHE_TTL_MS
+        ) {
+            return { value: credentialCache.value, error: "" };
+        }
+        let resolved;
         if (textOf(settings.envFile).trim() !== "") {
             const path = textOf(settings.envFile).trim();
             try {
@@ -1458,33 +1634,41 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (value === "") {
                     return { value: "", error: "Variable " + settings.envKey + " was not found in " + path };
                 }
-                return { value: value, error: "" };
+                resolved = { value: value, error: "" };
             } catch (err) {
                 return { value: "", error: "Could not read env file " + path };
             }
-        }
-        const secret = await readSecretApiKey();
-        let raw;
-        if (secret !== null) {
-            raw = secret.trim();
         } else {
-            raw = textOf(settings.apiKey).trim();
-            // One-time migration: a legacy plaintext store key moves to the
-            // keyring and the store field is cleared.
-            if (raw !== "" && secretsAvailable()) {
-                try {
-                    if (await writeSecretApiKey(raw)) {
-                        serverStore.Set(Object.assign({}, readSettings(), { apiKey: "" }));
+            const secret = await readSecretApiKey();
+            if (secret.error !== "") {
+                // Fail closed: a keyring failure must not silently fall
+                // back to a stale legacy plaintext key.
+                return { value: "", error: secret.error };
+            }
+            let raw;
+            if (secret.value !== null) {
+                raw = secret.value.trim();
+            } else {
+                raw = textOf(settings.apiKey).trim();
+                // One-time migration: a legacy plaintext store key moves to
+                // the keyring and the store field is cleared.
+                if (raw !== "" && secretsAvailable()) {
+                    try {
+                        if (await writeSecretApiKey(raw)) {
+                            serverStore.Set(Object.assign({}, readSettings(), { apiKey: "" }));
+                        }
+                    } catch (err) {
+                        // Keep using the legacy value for this probe.
                     }
-                } catch (err) {
-                    // Keep using the legacy value for this probe.
                 }
             }
+            if (/^\{env:[A-Za-z_][A-Za-z0-9_]*\}$/.test(raw)) {
+                return { value: "", error: "Replace the old environment-variable reference with an env file or raw API key" };
+            }
+            resolved = { value: raw, error: "" };
         }
-        if (/^\{env:[A-Za-z_][A-Za-z0-9_]*\}$/.test(raw)) {
-            return { value: "", error: "Replace the old environment-variable reference with an env file or raw API key" };
-        }
-        return { value: raw, error: "" };
+        credentialCache = { key: cacheKey, value: resolved.value, at: Date.now() };
+        return resolved;
     }
 
     function applyHealthFields(result, data) {
@@ -1496,7 +1680,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (result[key] === undefined || result[key] === null || result[key] === "") result[key] = extras[key];
         }
         if (Array.isArray(extras.loadedModels) && extras.loadedModels.length > 0 && !hasLoadedNames) {
-            result.loadedNames = extras.loadedModels.slice(0, 8);
+            result.loadedNames = extras.loadedModels;
             result.modelStatusKnown = true;
         }
         const model = textOf(data.model);
@@ -1681,14 +1865,18 @@ module.exports = plugin.defineWindow((ctx) => {
             Toast.Error("Mission Control", "Server URL is not valid");
             return;
         }
-        const resolved = await resolveApiKey(settings);
-        if (resolved.error !== "") {
-            Toast.Error("Mission Control", resolved.error);
-            return;
-        }
+        // Claim the in-flight slot before the first await: credential
+        // resolution can be slow (env-file read), and a second click during
+        // it must not issue a duplicate load/unload POST.
         loadState = { id: modelId, action: action };
         changed.Fire();
         try {
+            const resolved = await resolveApiKey(settings);
+            if (disposed) return;
+            if (resolved.error !== "") {
+                Toast.Error("Mission Control", resolved.error);
+                return;
+            }
             const res = await postJson(action === "unload" ? endpoint.unloadUrl : endpoint.loadUrl, { model: modelId }, resolved.value !== "" ? { Authorization: "Bearer " + resolved.value } : null, LOAD_TIMEOUT_SECONDS);
             if (!res.ok) {
                 Toast.Error("Mission Control", (action === "unload" ? "Unload" : "Load") + " failed for " + modelId + ": " + responseErrorMessage(res));
@@ -1714,16 +1902,24 @@ module.exports = plugin.defineWindow((ctx) => {
             Toast.Error("Mission Control", "Server URL is not valid");
             return;
         }
+        // Claim the active slot before the first await, as in controlModel.
+        const pendingRows = {};
+        for (const fixture of BENCH_ORDER) pendingRows[fixture] = { state: "pending" };
+        benchState = { active: true, model: id, rows: pendingRows, msg: "", result: null, previous: null };
+        benchChanged.Fire();
         const resolved = await resolveApiKey(settings);
+        if (disposed) {
+            benchState.active = false;
+            benchChanged.Fire();
+            return;
+        }
         if (resolved.error !== "") {
+            benchState = { active: false, model: id, rows: pendingRows, msg: resolved.error, result: null, previous: null };
+            benchChanged.Fire();
             Toast.Error("Mission Control", resolved.error);
             return;
         }
         const headers = resolved.value !== "" ? { Authorization: "Bearer " + resolved.value } : null;
-        const rows = {};
-        for (const fixture of BENCH_ORDER) rows[fixture] = { state: "pending" };
-        benchState = { active: true, model: id, rows: rows, msg: "", result: null, previous: null };
-        benchChanged.Fire();
         const nonce = System.Now();
         for (const fixture of BENCH_ORDER) {
             benchState.rows[fixture] = { state: "running" };
@@ -1860,7 +2056,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 offlineStreak += 1;
                 registerUnreachable();
             }
-            scheduleHealth();
+            // Re-arm from the probe start with the updated streak, as in
+            // the normal offline branch below.
+            scheduleNextHealthFrom(startedAt);
         });
         const current = readSettings();
         const endpoint = parseServerUrl(current.url);
@@ -1903,6 +2101,10 @@ module.exports = plugin.defineWindow((ctx) => {
             offlineStreak += 1;
             activeWarningIds = new Set();
             registerUnreachable();
+            // The timer armed at probe start used the previous streak, so
+            // re-arm from the probe start with the new backoff delay;
+            // otherwise every backoff step lags one probe behind.
+            scheduleNextHealthFrom(startedAt);
         } else {
             // Record the sample and the warnings BEFORE committing health:
             // the commit fires changed, and a render must never observe
@@ -1972,15 +2174,32 @@ module.exports = plugin.defineWindow((ctx) => {
     pollBackgroundIntervalEditor.Changed.Connect(() => {
         if (!disposed) dialogChanged.Fire();
     });
+    gpuTempThresholdEditor.Changed.Connect(() => {
+        if (!disposed) dialogChanged.Fire();
+    });
+    vramThresholdEditor.Changed.Connect(() => {
+        if (!disposed) dialogChanged.Fire();
+    });
+    kvThresholdEditor.Changed.Connect(() => {
+        if (!disposed) dialogChanged.Fire();
+    });
+    queueThresholdEditor.Changed.Connect(() => {
+        if (!disposed) dialogChanged.Fire();
+    });
     urlEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
     apiKeyEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
     envFileEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
     envKeyEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
     pollIntervalEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
     pollBackgroundIntervalEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
+    gpuTempThresholdEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
+    vramThresholdEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
+    kvThresholdEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
+    queueThresholdEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
 
     serverStore.Changed.Connect(() => {
         if (disposed) return;
+        credentialCache = null;
         offlineStreak = 0;
         healthAttempt += 1;
         healthInFlight = false;
@@ -2035,6 +2254,7 @@ module.exports = plugin.defineWindow((ctx) => {
         clearHealthDeadline();
     });
 
+    restorePerfHistory();
     task.spawn(pollHealth);
     scheduleTick();
 
@@ -2079,29 +2299,76 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     // Four threshold warnings, computed from fields the probe already parses.
+    // Thresholds come from settings; defaults are 85 °C / 95 % / 90 % / 4.
     function healthWarnings(h) {
         if (!isRecord(h) || h.state !== "online") return [];
+        const thresholds = readSettings();
         const warnings = [];
         const gpu = isRecord(h.gpu) ? h.gpu : null;
         const tempC = gpu ? finite(gpu.tempC) : null;
-        if (tempC !== null && tempC >= 85) warnings.push({ id: "gpu-temp", text: "GPU " + trimNumber(tempC) + "°C" });
+        if (tempC !== null && tempC >= thresholds.gpuTempThresholdC) {
+            warnings.push({ id: "gpu-temp", text: "GPU " + trimNumber(tempC) + "°C" });
+        }
         const usedMib = gpu ? finite(gpu.usedMib) : null;
         const totalMib = gpu ? finite(gpu.totalMib) : null;
-        if (usedMib !== null && totalMib !== null && totalMib > 0 && usedMib / totalMib >= 0.95) {
+        if (usedMib !== null && totalMib !== null && totalMib > 0 && usedMib / totalMib >= thresholds.vramThresholdPercent / 100) {
             warnings.push({ id: "vram", text: "VRAM " + Math.round((usedMib / totalMib) * 100) + "% full" });
         }
         const kvUsed = finite(h.kvUsed);
         const kvCapacity = finite(h.kvCapacity);
-        if (kvUsed !== null && kvCapacity !== null && kvCapacity > 0 && kvUsed / kvCapacity >= 0.9) {
+        if (kvUsed !== null && kvCapacity !== null && kvCapacity > 0 && kvUsed / kvCapacity >= thresholds.kvThresholdPercent / 100) {
             warnings.push({ id: "kv", text: "KV " + Math.round((kvUsed / kvCapacity) * 100) + "% full" });
         }
         const queued = finite(h.concurrencyQueued) !== null ? finite(h.concurrencyQueued) : finite(h.slotsQueued);
-        if (queued !== null && queued >= 4) warnings.push({ id: "queue", text: queued + " queued" });
+        if (queued !== null && queued >= thresholds.queueThreshold) {
+            warnings.push({ id: "queue", text: queued + " queued" });
+        }
         return warnings;
+    }
+
+    function persistPerfHistory() {
+        if (!readSettings().showPerfHistory) return;
+        perfHistoryUrl = readSettings().url;
+        try {
+            perfStore.Set({ url: perfHistoryUrl, samples: perfHistory.slice(-PERF_HISTORY_MAX) });
+        } catch (err) { /* persisted history is best-effort */ }
+    }
+
+    // Restore the persisted ring buffer for the current server. Samples for
+    // another URL, malformed entries, and anything beyond the cap are dropped.
+    function restorePerfHistory() {
+        let raw = null;
+        try {
+            raw = perfStore.Get();
+        } catch (err) {
+            return;
+        }
+        if (!isRecord(raw) || !Array.isArray(raw.samples)) return;
+        const url = textOf(raw.url);
+        if (url !== "" && url !== readSettings().url) return;
+        const fields = ["gen", "prefill", "read", "genLast", "requests", "prompt", "reused", "written", "kvUsed", "kvCapacity"];
+        const restored = [];
+        for (const entry of raw.samples) {
+            if (!isRecord(entry)) continue;
+            const at = finite(entry.at);
+            if (at === null || at <= 0) continue;
+            const sample = { at: at };
+            for (const field of fields) sample[field] = finite(entry[field]);
+            restored.push(sample);
+        }
+        perfHistory = restored.slice(-PERF_HISTORY_MAX);
+        perfHistoryUrl = url !== "" ? url : readSettings().url;
     }
 
     function recordPerfSample(result) {
         if (!isRecord(result) || result.state !== "online") return;
+        const currentUrl = readSettings().url;
+        if (perfHistoryUrl !== "" && perfHistoryUrl !== currentUrl) {
+            // The configured server changed since the last sample; a new
+            // server's history must not be appended to the old one's.
+            perfHistory = [];
+            perfHistoryUrl = "";
+        }
         const lastTimings = isRecord(result.lastTimings) ? result.lastTimings : null;
         const totals = isRecord(result.totals) ? result.totals : null;
         const sample = {
@@ -2132,6 +2399,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         perfHistory.push(sample);
         while (perfHistory.length > PERF_HISTORY_MAX) perfHistory.shift();
+        persistPerfHistory();
     }
 
     function historyLine() {
@@ -3306,6 +3574,13 @@ module.exports = plugin.defineWindow((ctx) => {
                             fetchedAt: Date.now(),
                         };
                         next.sig = todosContentSig(next);
+                        // Map preserves insertion order: evict the oldest
+                        // entries once the cache would exceed its cap.
+                        while (sessionTodosCache.size >= SESSION_TODOS_CACHE_MAX) {
+                            const oldest = sessionTodosCache.keys().next().value;
+                            if (oldest === undefined) break;
+                            sessionTodosCache.delete(oldest);
+                        }
                         sessionTodosCache.set(sessionId, next);
                         // Fire only on a real content change. An identical
                         // refetch used to fire the global changed signal
@@ -3332,13 +3607,33 @@ module.exports = plugin.defineWindow((ctx) => {
     // box on every poll, because uptimeSeconds, live tok/s and GPU jitter
     // change health.key even when nothing the user reads has moved — that
     // rebuild is what made the session tab flicker and reset.
-    function tasksBoxVersion(props, sessionId) {
-        const todoParts = [];
+    // Child session ids of the visible session (its running subagents).
+    function childSessionIds(sessionId) {
+        const ids = [];
+        if (sessionId === "") return ids;
         try {
-            sessionTodosCache.forEach((entry, sid) => {
-                todoParts.push(sid + "=" + (isRecord(entry) && typeof entry.sig === "string" ? entry.sig : ""));
-            });
-        } catch (err) { /* cache unavailable */ }
+            const all = typeof Sessions.List === "function" ? Sessions.List() : [];
+            if (Array.isArray(all)) {
+                for (const child of all) {
+                    if (child && child.parentId === sessionId && typeof child.id === "string" && child.id !== "") {
+                        ids.push(child.id);
+                    }
+                }
+            }
+        } catch (err) { /* session list unavailable */ }
+        return ids;
+    }
+
+    function tasksBoxVersion(props, sessionId) {
+        // Only the visible session and its children can affect this box;
+        // serializing every cached session made each version key O(cache)
+        // and rebuilt the memo on unrelated sessions' changes.
+        const relevant = sessionId === "" ? [] : [sessionId].concat(childSessionIds(sessionId));
+        const todoParts = [];
+        for (const sid of relevant) {
+            const entry = sessionTodosCache.get(sid);
+            todoParts.push(sid + "=" + (isRecord(entry) && typeof entry.sig === "string" ? entry.sig : ""));
+        }
         const childParts = [];
         try {
             const all = typeof Sessions.List === "function" ? Sessions.List() : [];
@@ -3399,13 +3694,11 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!sessionId) return;
         try {
             sessionTodos(sessionId);
-            const all = typeof Sessions.List === "function" ? Sessions.List() : [];
-            if (Array.isArray(all)) {
-                for (const child of all) {
-                    if (child && child.parentId === sessionId && typeof child.id === "string" && child.id !== "") {
-                        sessionTodos(child.id);
-                    }
-                }
+            // Child messages are only rendered when the box is expanded;
+            // fetching every child while collapsed wasted local API calls.
+            if (!(isRecord(tasksStore.Get()) && tasksStore.Get().expanded === true)) return;
+            for (const childId of childSessionIds(sessionId)) {
+                sessionTodos(childId);
             }
         } catch (err) { /* task refresh is best-effort */ }
     }
@@ -3529,6 +3822,7 @@ module.exports = plugin.defineWindow((ctx) => {
         // Left column: the main session's task checklist (✓ done, ● current,
         // ○ pending) plus its running subagents, capped so the bar stays
         // compact.
+        const tasksExpanded = isRecord(tasksStore.Get()) && tasksStore.Get().expanded === true;
         const sessionData = sessionTodos(sessionId);
         const todos = sessionData.todos.length > 0 ? sessionData.todos : (sessionData.planned || []);
         // Running subagents: prefer the session list (parentId link, the
@@ -3593,7 +3887,9 @@ module.exports = plugin.defineWindow((ctx) => {
             taskRows.push(ui.text('+' + (todos.length - 8) + ' more', { key: "opencode-mission-control-task-more", size: 10, color: 'text-faint', noWrap: true }));
         }
         const selectedSubagent = isRecord(tasksStore.Get()) && typeof tasksStore.Get().selected === 'string' ? tasksStore.Get().selected : '';
-        const subagentRows = subagents.map((sub, idx) => {
+        // Collapsed shows only the one-line summary, so do not fetch child
+        // messages to build rows that will be discarded.
+        const subagentRows = tasksExpanded ? subagents.map((sub, idx) => {
             const detailed = selectedSubagent ? sub.sessionId === selectedSubagent : idx === 0;
             const subKey = typeof sub.sessionId === 'string' && sub.sessionId !== '' ? sub.sessionId : 'idx-' + idx;
             const headerKey = 'opencode-mission-control-subagent-' + subKey;
@@ -3666,7 +3962,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (parts.length > 0) rows.push(ui.text(parts.join(' · '), { key: 'opencode-mission-control-sub-usage-' + subKey, size: 10, color: 'text-weak', truncate: true }));
             }
             return ui.col({ w: 'full', gap: 4, key: 'opencode-mission-control-subagent-row-' + subKey }, rows);
-        });
+        }) : [];
         const leftBody = [];
         if (todos.length > 0) leftBody.push(...taskRows);
         else if (subagents.length === 0) leftBody.push(ui.text('No tasks yet', { key: "opencode-mission-control-tasks-empty", size: 11, color: 'text-weaker', noWrap: true }));
@@ -3674,7 +3970,6 @@ module.exports = plugin.defineWindow((ctx) => {
         // Tasks get their own box on the far left, beside the status bar.
         // Clicking its header expands it to show up to 8 planned-task rows
         // per checklist (or all of them when fewer are planned).
-        const tasksExpanded = isRecord(tasksStore.Get()) && tasksStore.Get().expanded === true;
         const summaryParts = [];
         if (todos.length > 0) summaryParts.push(taskDone + "/" + todos.length + " tasks");
         if (subagents.length > 0) summaryParts.push(subagents.length + " subagent" + (subagents.length === 1 ? "" : "s") + " running");
@@ -3945,7 +4240,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function renderSettingsDialog(view) {
         const version = [
-            "mc-settings-v4",
+            "mc-settings-v5",
             String(serverStore.Version()),
             String(dialogChanged.Version()),
             String(urlEditor.Version()),
@@ -3954,6 +4249,10 @@ module.exports = plugin.defineWindow((ctx) => {
             String(envKeyEditor.Version()),
             String(pollIntervalEditor.Version()),
             String(pollBackgroundIntervalEditor.Version()),
+            String(gpuTempThresholdEditor.Version()),
+            String(vramThresholdEditor.Version()),
+            String(kvThresholdEditor.Version()),
+            String(queueThresholdEditor.Version()),
             themeId(),
             localeId(),
         ].join("|");
@@ -3984,12 +4283,32 @@ module.exports = plugin.defineWindow((ctx) => {
                 );
             }
             const err = serverUrlError(urlEditor.Text());
-            const keyErr = envFileEditor.Text().trim() !== "" ? envKeyError(envKeyEditor.Text()) : "";
+            // Mirrors saveSettings: with an env file the env-key name is
+            // validated; without one the raw API key is. Both must be
+            // visible here and block Save, not fail silently on save.
+            const keyErr =
+                envFileEditor.Text().trim() !== ""
+                    ? envKeyError(envKeyEditor.Text())
+                    : apiKeyError(apiKeyEditor.Text().trim());
             const pollIntervalErr = intervalError(pollIntervalEditor.Text(), MIN_POLL_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS);
             const pollBackgroundIntervalErr = intervalError(
                 pollBackgroundIntervalEditor.Text(),
                 MIN_POLL_BACKGROUND_INTERVAL_SECONDS,
                 MAX_POLL_BACKGROUND_INTERVAL_SECONDS
+            );
+            const gpuTempThresholdErr = thresholdError(
+                gpuTempThresholdEditor.Text(),
+                MIN_GPU_TEMP_THRESHOLD_C,
+                MAX_GPU_TEMP_THRESHOLD_C,
+                "°C"
+            );
+            const vramThresholdErr = thresholdError(vramThresholdEditor.Text(), MIN_PERCENT_THRESHOLD, MAX_PERCENT_THRESHOLD, "%");
+            const kvThresholdErr = thresholdError(kvThresholdEditor.Text(), MIN_PERCENT_THRESHOLD, MAX_PERCENT_THRESHOLD, "%");
+            const queueThresholdErr = thresholdError(
+                queueThresholdEditor.Text(),
+                MIN_QUEUE_THRESHOLD,
+                MAX_QUEUE_THRESHOLD,
+                "queued requests"
             );
             return ui.col(DIALOG_ROOT, [
                 ui.dialogHeader({
@@ -4027,8 +4346,12 @@ module.exports = plugin.defineWindow((ctx) => {
                             secure: true,
                             icon: "lock",
                             placeholder: "Optional raw bearer token",
+                            invalid: envFileEditor.Text().trim() === "" && keyErr !== "",
                         }),
-                        "Optional raw bearer token. Used when the env file field is empty."
+                        envFileEditor.Text().trim() === "" && keyErr !== ""
+                            ? keyErr
+                            : "Optional raw bearer token. Used when the env file field is empty.",
+                        envFileEditor.Text().trim() === "" && keyErr !== ""
                     ),
                     fieldGroup(
                         "ENV FILE",
@@ -4053,12 +4376,12 @@ module.exports = plugin.defineWindow((ctx) => {
                             dir: "ltr",
                             mono: true,
                             placeholder: "API_KEY",
-                            invalid: keyErr !== "",
+                            invalid: envFileEditor.Text().trim() !== "" && keyErr !== "",
                         }),
-                        keyErr !== ""
+                        envFileEditor.Text().trim() !== "" && keyErr !== ""
                             ? keyErr
                             : "Variable to read from the env file. Defaults to API_KEY.",
-                        keyErr !== ""
+                        envFileEditor.Text().trim() !== "" && keyErr !== ""
                     ),
                     fieldGroup(
                         "UPDATE INTERVAL (SECONDS)",
@@ -4095,6 +4418,74 @@ module.exports = plugin.defineWindow((ctx) => {
                             : "Used when Mission Control is not on a visible dashboard route. Use 5–300 seconds.",
                         pollBackgroundIntervalErr !== ""
                     ),
+                    fieldGroup(
+                        "GPU TEMPERATURE THRESHOLD (°C)",
+                        ui.field({
+                            key: "opencode-mission-control-settings-gpu-temp-threshold",
+                            editor: gpuTempThresholdEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            placeholder: String(DEFAULT_GPU_TEMP_THRESHOLD_C),
+                            invalid: gpuTempThresholdErr !== "",
+                        }),
+                        gpuTempThresholdErr !== ""
+                            ? gpuTempThresholdErr
+                            : "Warn when the GPU reaches this temperature. Default 85. Applies when Threshold warnings is on.",
+                        gpuTempThresholdErr !== ""
+                    ),
+                    fieldGroup(
+                        "VRAM THRESHOLD (%)",
+                        ui.field({
+                            key: "opencode-mission-control-settings-vram-threshold",
+                            editor: vramThresholdEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            placeholder: String(DEFAULT_VRAM_THRESHOLD_PERCENT),
+                            invalid: vramThresholdErr !== "",
+                        }),
+                        vramThresholdErr !== ""
+                            ? vramThresholdErr
+                            : "Warn when VRAM used reaches this percentage of total. Default 95.",
+                        vramThresholdErr !== ""
+                    ),
+                    fieldGroup(
+                        "KV CACHE THRESHOLD (%)",
+                        ui.field({
+                            key: "opencode-mission-control-settings-kv-threshold",
+                            editor: kvThresholdEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            placeholder: String(DEFAULT_KV_THRESHOLD_PERCENT),
+                            invalid: kvThresholdErr !== "",
+                        }),
+                        kvThresholdErr !== ""
+                            ? kvThresholdErr
+                            : "Warn when the KV cache reaches this percentage of capacity. Default 90.",
+                        kvThresholdErr !== ""
+                    ),
+                    fieldGroup(
+                        "QUEUED REQUESTS THRESHOLD",
+                        ui.field({
+                            key: "opencode-mission-control-settings-queue-threshold",
+                            editor: queueThresholdEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            placeholder: String(DEFAULT_QUEUE_THRESHOLD),
+                            invalid: queueThresholdErr !== "",
+                        }),
+                        queueThresholdErr !== ""
+                            ? queueThresholdErr
+                            : "Warn when at least this many requests are queued. Default 4.",
+                        queueThresholdErr !== ""
+                    ),
                     ui.col(FIELD_GROUP, [
                         ui.text("FEATURES", FIELD_LABEL),
                         featureCheckbox("showApiEstimate", "API-equivalent $ estimates", "Show hypothetical ≈$ API-equiv. costs on the Model and Activity tiles. Recorded cost stays as-is."),
@@ -4120,7 +4511,15 @@ module.exports = plugin.defineWindow((ctx) => {
                         key: "opencode-mission-control-settings-save",
                         text: "Save",
                         variant: "contrast",
-                        disabled: err !== "" || keyErr !== "" || pollIntervalErr !== "" || pollBackgroundIntervalErr !== "",
+                        disabled:
+                            err !== "" ||
+                            keyErr !== "" ||
+                            pollIntervalErr !== "" ||
+                            pollBackgroundIntervalErr !== "" ||
+                            gpuTempThresholdErr !== "" ||
+                            vramThresholdErr !== "" ||
+                            kvThresholdErr !== "" ||
+                            queueThresholdErr !== "",
                         onPress: view.Handler(() => {
                             saveSettings();
                         }),
@@ -4371,14 +4770,36 @@ module.exports = plugin.defineWindow((ctx) => {
                 const year = localDate.getUTCFullYear();
                 const todayNum = localDayNumber(now, offsetSeconds);
                 const statsRes = safeResource(STATS_PATH, String(tick.Version()), dashboardServerKey);
-                const payload = resourceJson(statsRes);
+                // Same last-good rule as the dashboard: keep showing the
+                // cached payload while a refetch is in flight, but never
+                // mask an errored resource with stale data.
+                const statsPayload = resourceJson(statsRes);
+                if (statsPayload) lastStatsPayload = { serverKey: dashboardServerKey, payload: statsPayload };
+                const statsStale =
+                    !statsPayload &&
+                    lastStatsPayload &&
+                    lastStatsPayload.serverKey === dashboardServerKey &&
+                    (!statsRes || statsRes.status !== "error");
+                const displayStatsRes = statsStale ? { status: "ready", json: lastStatsPayload.payload } : statsRes;
+                const payload = resourceJson(displayStatsRes);
                 const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
                 if (!data) {
+                    const failed = !!statsRes && statsRes.status === "error";
                     return ui.col(DIALOG_ROOT, [
                         ui.dialogHeader({ title: "Stats", description: "opencode usage for " + year }),
                         ui.box(DIALOG_DIVIDER),
                         ui.col(DIALOG_BODY, [
-                            ui.text("Loading stats…", { key: "opencode-mission-control-stats-loading", size: 12, color: "text-muted", wrap: true }),
+                            ui.text(
+                                failed ? "Stats could not be loaded." : "Loading stats…",
+                                {
+                                    key: failed
+                                        ? "opencode-mission-control-stats-error"
+                                        : "opencode-mission-control-stats-loading",
+                                    size: 12,
+                                    color: failed ? "status-danger" : "text-muted",
+                                    wrap: true,
+                                }
+                            ),
                         ]),
                         ui.row(DIALOG_FOOTER, [
                             ui.spacer(),

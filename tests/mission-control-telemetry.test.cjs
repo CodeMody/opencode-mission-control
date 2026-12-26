@@ -6,23 +6,25 @@ if (!pluginPath) throw new Error("Usage: node tests/mission-control-telemetry.te
 
 function signal() {
     const listeners = [];
+    let version = 0;
     return {
         Connect(listener) { listeners.push(listener); },
         Disconnect(listener) {
             const index = listeners.indexOf(listener);
             if (index >= 0) listeners.splice(index, 1);
         },
-        Fire(...args) { listeners.forEach((listener) => listener(...args)); },
-        Version() { return 0; },
+        Fire(...args) { version += 1; listeners.forEach((listener) => listener(...args)); },
+        Version() { return version; },
     };
 }
 
 function editor(initial) {
     let value = initial;
+    let version = 0;
     return {
         Text() { return value; },
-        SetText(next) { value = String(next); },
-        Version() { return 0; },
+        SetText(next) { value = String(next); version += 1; },
+        Version() { return version; },
         Changed: signal(),
         Submitted: signal(),
     };
@@ -30,10 +32,11 @@ function editor(initial) {
 
 function store(initial) {
     let value = initial;
+    let version = 0;
     const result = {
         Get() { return value; },
-        Set(next) { value = next; result.Changed.Fire(); },
-        Version() { return 0; },
+        Set(next) { value = next; version += 1; result.Changed.Fire(); },
+        Version() { return version; },
         Changed: signal(),
     };
     return result;
@@ -78,6 +81,20 @@ function loadPlugin() {
         effectivePollSeconds,
         getOfflineStreak: () => offlineStreak,
         setOfflineStreak: (value) => { offlineStreak = value; },
+        // Threshold-warning hooks: user-configurable warning limits.
+        healthWarnings,
+        // Perf-history hooks: in-memory ring buffer + persisted store.
+        recordPerfSample,
+        restorePerfHistory,
+        getPerfHistory: () => perfHistory,
+        perfStore,
+        // Keyring / in-flight-guard hooks.
+        readSecretApiKey,
+        deleteSecretApiKey,
+        controlModel,
+        runBench,
+        getLoadState: () => loadState,
+        getBenchState: () => benchState,
     };
 ` + source.slice(closing);
 
@@ -627,8 +644,10 @@ async function main() {
         assert(limit === envCap + 1, "child command must carry the output cap");
         return { ok: true, stdout: "z".repeat(limit), stderr: "" };
     });
+    // Distinct apiKey => distinct credential-cache key, so this re-reads
+    // instead of returning the at-cap result cached above.
     const endless = await test.resolveApiKey({
-        apiKey: "synthetic-raw-key",
+        apiKey: "synthetic-raw-key-endless",
         envFile: outside,
         envKey: "API_KEY",
     });
@@ -637,6 +656,22 @@ async function main() {
     const boundedSpec = harness.processCalls[harness.processCalls.length - 1];
     assert.strictEqual(boundedSpec.program, "head");
     assert.deepStrictEqual(boundedSpec.args, ["-c", String(envCap + 1), outside]);
+
+    // Successful resolves are cached briefly: a second identical resolve
+    // must not spawn the child again.
+    const cachePath = "/home/.secrets/cached.env";
+    let cacheReads = 0;
+    harness.setProcess(async () => {
+        cacheReads += 1;
+        return { ok: true, stdout: "API_KEY=synthetic-cached-key\n", stderr: "" };
+    });
+    const cacheSettings = { apiKey: "synthetic-raw-key", envFile: cachePath, envKey: "API_KEY" };
+    assert.deepStrictEqual(await test.resolveApiKey(cacheSettings), { value: "synthetic-cached-key", error: "" });
+    assert.deepStrictEqual(await test.resolveApiKey(cacheSettings), { value: "synthetic-cached-key", error: "" });
+    assert.strictEqual(cacheReads, 1, "second identical resolve uses the credential cache");
+    test.serverStore.Set({ ...test.readSettings() });
+    assert.deepStrictEqual(await test.resolveApiKey(cacheSettings), { value: "synthetic-cached-key", error: "" });
+    assert.strictEqual(cacheReads, 2, "a settings change invalidates the credential cache");
 
     // Security: an oversized workspace read is rejected too, not just the
     // process fallback (the read cap applies to every env-file source).
@@ -975,6 +1010,165 @@ async function main() {
         pollPhase = "";
         test.changed.Disconnect(pollCapture);
     }
+
+    // Warning thresholds are user-configurable, default to the historical
+    // 85 °C / 95 % / 90 % / 4, and clamp to safe ranges.
+    assert.strictEqual(test.readSettings().gpuTempThresholdC, 85);
+    assert.strictEqual(test.readSettings().vramThresholdPercent, 95);
+    assert.strictEqual(test.readSettings().kvThresholdPercent, 90);
+    assert.strictEqual(test.readSettings().queueThreshold, 4);
+    test.serverStore.Set({ ...test.readSettings(), gpuTempThresholdC: 120, vramThresholdPercent: 0, kvThresholdPercent: 101, queueThreshold: 0 });
+    assert.strictEqual(test.readSettings().gpuTempThresholdC, 100, "GPU threshold clamps to maximum");
+    assert.strictEqual(test.readSettings().vramThresholdPercent, 1, "VRAM threshold clamps to minimum");
+    assert.strictEqual(test.readSettings().kvThresholdPercent, 100, "KV threshold clamps to maximum");
+    assert.strictEqual(test.readSettings().queueThreshold, 1, "queue threshold clamps to minimum");
+    test.serverStore.Set({ ...test.readSettings(), gpuTempThresholdC: 85, vramThresholdPercent: 95, kvThresholdPercent: 90, queueThreshold: 4 });
+    const warningHealth = {
+        state: "online",
+        gpu: { tempC: 86, usedMib: 9600, totalMib: 10000 },
+        kvUsed: 9100,
+        kvCapacity: 10000,
+        concurrencyQueued: 4,
+    };
+    const warningIds = () => test.healthWarnings(warningHealth).map((w) => w.id);
+    assert.deepStrictEqual(warningIds(), ["gpu-temp", "vram", "kv", "queue"], "defaults warn on all four crossings");
+    test.serverStore.Set({ ...test.readSettings(), gpuTempThresholdC: 90 });
+    assert(!warningIds().includes("gpu-temp"), "raising the GPU threshold silences it");
+    test.serverStore.Set({ ...test.readSettings(), gpuTempThresholdC: 85, vramThresholdPercent: 97 });
+    assert(!warningIds().includes("vram"), "raising the VRAM threshold silences it");
+    test.serverStore.Set({ ...test.readSettings(), vramThresholdPercent: 95, kvThresholdPercent: 92 });
+    assert(!warningIds().includes("kv"), "raising the KV threshold silences it");
+    test.serverStore.Set({ ...test.readSettings(), kvThresholdPercent: 90, queueThreshold: 5 });
+    assert(!warningIds().includes("queue"), "raising the queue threshold silences it");
+    test.serverStore.Set({ ...test.readSettings(), queueThreshold: 4 });
+    assert.deepStrictEqual(test.healthWarnings({ ...warningHealth, state: "offline" }), [], "no warnings when offline");
+
+    // Perf history persists to the perf store (keyed by URL) and restores
+    // capped and normalized, dropping malformed entries and other servers'.
+    const perfResult = (gen, requests) => ({
+        state: "online",
+        liveTokS: gen,
+        livePromptTokS: 200,
+        totals: { requests: requests, prompt: 1000, reused: 250, written: 500 },
+        kvUsed: 1000,
+        kvCapacity: 4000,
+    });
+    const perfBefore = test.getPerfHistory().length;
+    test.recordPerfSample(perfResult(33.5, 42));
+    assert.strictEqual(test.getPerfHistory().length, perfBefore + 1, "distinct sample is recorded");
+    assert.strictEqual(test.getPerfHistory()[test.getPerfHistory().length - 1].gen, 33.5);
+    const persistedPerf = test.perfStore.Get();
+    assert.strictEqual(persistedPerf.url, test.readSettings().url, "persisted history is keyed by server URL");
+    assert.strictEqual(persistedPerf.samples.length, test.getPerfHistory().length);
+    assert.strictEqual(persistedPerf.samples[persistedPerf.samples.length - 1].gen, 33.5);
+    test.recordPerfSample(perfResult(33.5, 42));
+    assert.strictEqual(test.getPerfHistory().length, perfBefore + 1, "identical sample is deduplicated");
+    assert.strictEqual(test.perfStore.Get().samples.length, perfBefore + 1, "deduplicated sample is not re-persisted");
+    const seeded = [{ at: 0, gen: 999 }, { gen: 999 }, "junk"].concat(
+        Array.from({ length: 25 }, (_, i) => ({
+            at: 1700000000000 + i,
+            gen: i + 1,
+            prefill: 200,
+            read: null,
+            genLast: null,
+            requests: i,
+            prompt: null,
+            reused: null,
+            written: null,
+            kvUsed: null,
+            kvCapacity: null,
+            extra: "dropped",
+        }))
+    );
+    test.perfStore.Set({ url: test.readSettings().url, samples: seeded });
+    test.restorePerfHistory();
+    assert.strictEqual(test.getPerfHistory().length, 20, "restored history is capped at 20");
+    assert.strictEqual(test.getPerfHistory()[0].gen, 6, "restored history keeps the most recent samples");
+    assert.strictEqual(test.getPerfHistory()[19].gen, 25);
+    assert(!("extra" in test.getPerfHistory()[0]), "restored samples are normalized to known fields");
+    test.perfStore.Set({ url: "http://other.example/v1", samples: [{ at: 1700000000000, gen: 777 }] });
+    test.restorePerfHistory();
+    assert.strictEqual(test.getPerfHistory().length, 20, "history for another server is not restored");
+    assert.strictEqual(test.getPerfHistory()[19].gen, 25);
+    test.perfStore.Set({ url: "", samples: [] });
+
+    // Authority parsing: unbracketed IPv6 and empty ports are rejected;
+    // bracketed IPv6 is accepted.
+    assert.strictEqual(test.parseServerUrl("https://::1/v1"), null, "unbracketed IPv6 host rejected");
+    assert.strictEqual(test.parseServerUrl("http://127.0.0.1:/v1"), null, "empty port rejected");
+    assert.strictEqual(test.parseServerUrl("http://[::1]:8080/v1").host, "[::1]:8080");
+    assert.strictEqual(test.parseServerUrl("http://[::1]:/v1"), null, "empty bracketed port rejected");
+    // Write endpoints live beside the API root, not under /models.
+    const modelsBase = test.parseServerUrl("http://127.0.0.1:8080/v1/models");
+    assert.strictEqual(modelsBase.modelsUrl, "http://127.0.0.1:8080/v1/models");
+    assert.strictEqual(modelsBase.loadUrl, "http://127.0.0.1:8080/v1/load");
+    assert.strictEqual(modelsBase.unloadUrl, "http://127.0.0.1:8080/v1/unload");
+    assert.strictEqual(modelsBase.chatUrl, "http://127.0.0.1:8080/v1/chat/completions");
+
+    // More than eight models are all retained (dialog and picker).
+    harness.setHttp(routeResponder({
+        "/v1/models": response({ data: Array.from({ length: 10 }, (_, i) => ({ id: "model-" + i })) }),
+    }));
+    const many = await test.probeServer(test.parseServerUrl("http://127.0.0.1:8080/v1"), "");
+    assert.strictEqual(many.modelNames.length, 10, "all model names retained");
+    assert.strictEqual(many.modelDetails.length, 10, "all model details retained");
+
+    // Engine-only /metrics and /v1/status payloads are recognized.
+    harness.setHttp(routeResponder({
+        "/v1/models": response({ data: [{ id: "model-a" }] }),
+        "/health": new Error("unavailable"),
+        "/v1/status": response({ engine: { version: "eng-9" } }),
+        "/metrics": response({ engine: { model: "model-a", quant: "FP8" } }),
+    }));
+    const engineOnly = await test.probeServer(test.parseServerUrl("http://127.0.0.1:8080/v1"), "");
+    assert.strictEqual(engineOnly.engineVersion, "eng-9", "engine-only /v1/status recognized");
+    assert.strictEqual(engineOnly.quant, "FP8", "engine-only /metrics recognized");
+    harness.setHttp(routeResponder({
+        "/v1/models": response({ data: [{ id: "model-a" }] }),
+        "/health": new Error("unavailable"),
+        "/v1/status": response({ error: "missing" }, 404),
+        "/metrics": response({ hardware: { gpus: [{ util: 40, mem_used: 1048576, mem_total: 2097152, temp: 55, power: 100 }], ram_used: 1073741824, ram_total: 2147483648 } }),
+    }));
+    const hardwareOnly = await test.probeServer(test.parseServerUrl("http://127.0.0.1:8080/v1"), "");
+    assert.strictEqual(hardwareOnly.gpu.utilPct, 40, "hardware-only /metrics recognized");
+    assert.strictEqual(hardwareOnly.ram.usedGib, 1);
+
+    // Keyring failures fail closed: a throwing GetAsync is an error, not a
+    // silent fallback to a stale legacy plaintext key.
+    harness.secrets.set("api-key", "synthetic-keyring-key");
+    test.serverStore.Set({ ...test.readSettings(), apiKey: "synthetic-stale-keyring-test" });
+    const originalGet = harness.services.Secrets.GetAsync;
+    harness.services.Secrets.GetAsync = async () => { throw new Error("keyring locked"); };
+    const keyringError = await test.resolveApiKey(test.readSettings());
+    assert.strictEqual(keyringError.value, "", "keyring error does not fall back to legacy key");
+    assert(keyringError.error.includes("keyring"), "keyring error is surfaced");
+    harness.services.Secrets.GetAsync = originalGet;
+    const originalDelete = harness.services.Secrets.DeleteAsync;
+    harness.services.Secrets.DeleteAsync = async () => false;
+    assert.strictEqual(await test.deleteSecretApiKey(), false, "failed delete is reported");
+    harness.services.Secrets.DeleteAsync = originalDelete;
+    harness.secrets.delete("api-key");
+    test.serverStore.Set({ ...test.readSettings(), apiKey: "" });
+
+    // In-flight guards are claimed before credential resolution: a second
+    // concurrent load or bench must not issue a duplicate request.
+    harness.resetRequests();
+    harness.setHttp(async () => response({ ok: true }));
+    const firstLoad = test.controlModel("model-a", "load");
+    const secondLoad = test.controlModel("model-a", "load");
+    await Promise.all([firstLoad, secondLoad]);
+    assert.strictEqual(harness.requests.filter((r) => r.method === "POST").length, 1, "concurrent loads are deduplicated");
+    assert.strictEqual(test.getLoadState(), null, "load state clears after completion");
+    const postsBeforeBench = harness.requests.filter((r) => r.method === "POST").length;
+    const firstBench = test.runBench("model-a");
+    const secondBench = test.runBench("model-a");
+    await Promise.all([firstBench, secondBench]);
+    assert.strictEqual(
+        harness.requests.filter((r) => r.method === "POST").length,
+        postsBeforeBench + 1,
+        "concurrent benches are deduplicated"
+    );
+    assert.strictEqual(test.getBenchState().active, false, "bench state clears after completion");
 
     // Security: raw API keys live in the OS keyring (Secrets), not the
     // plaintext store. A legacy store key is used once, migrated to the

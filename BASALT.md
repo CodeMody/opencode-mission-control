@@ -2,10 +2,10 @@
 
 Everything Basalt-related built on top of Mission Control 1.22.0 (26 Dec 2026).
 The plugin files here mirror the versions installed and tested live on the
-author's machine (Mission Control 1.23.0), plus the Basalt Server Control
+author's machine (Mission Control 1.24.0), plus the Basalt Server Control
 1.2.0 SSH-target extension added on this branch.
 
-## Mission Control (`init.js`, `plugin.toml`) — v1.23.0
+## Mission Control (`init.js`, `plugin.toml`) — v1.24.0
 
 - Perf line on the server tile and session bar from Basalt `/v1/status` +
   `/metrics` (live gen/prefill tok/s, best rates, quant/KV, KV capacity,
@@ -19,9 +19,10 @@ author's machine (Mission Control 1.23.0), plus the Basalt Server Control
   recorded cost stays `$0`). Rates for Qwen4 / Qwen4 refusals, Muse Glimmer
   1.5, Mistral 5 Nano; reasoning bills as output, cache writes at input rate.
 - Offline probe backoff (exponential doubling, cap 30 s).
-- Perf/usage history ring buffer (20 samples) on the server tile and session bar.
-- Four threshold warnings (GPU temp ≥85 °C, VRAM ≥95 %, KV ≥90 %, queue ≥4)
-  with a one-shot toast per crossing.
+- Perf/usage history ring buffer (20 samples) on the server tile and session bar,
+  persisted in the `perf` store keyed by server URL and restored on restart.
+- Four threshold warnings (GPU temp ≥85 °C, VRAM ≥95 %, KV ≥90 %, queue ≥4 by
+  default; all four editable in Settings) with a one-shot toast per crossing.
 - All-models detail dialog from `/v1/models`.
 - Model load/unload via `POST /v1/load` / `POST /v1/unload` in the models dialog.
 - Basalt web bench ported from `serve/web/bench.js` (conv/struct/prose/prefill
