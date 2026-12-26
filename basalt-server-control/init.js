@@ -103,9 +103,10 @@ function parseServerUrl(raw) {
     if (!match) return null;
     const scheme = match[1].toLowerCase();
     const authority = match[2];
-    let displayHost = authority;
-    const at = displayHost.lastIndexOf("@");
-    if (at >= 0) displayHost = displayHost.slice(at + 1);
+    // Credentials must never be embedded in the URL: reject userinfo instead
+    // of hiding it from the display host (matches Mission Control's policy).
+    if (authority.indexOf("@") >= 0) return null;
+    const displayHost = authority;
     let path = match[3] || "";
     while (path.length > 1 && path.charAt(path.length - 1) === "/") path = path.slice(0, -1);
     path = path.replace(/\/chat\/completions$/i, "");
@@ -121,6 +122,9 @@ function serverUrlError(raw) {
     const text = textOf(raw).trim();
     if (text === "") return "Enter the server URL, for example http://127.0.0.1:8080/v1";
     if (/\s/.test(text)) return "The URL cannot contain spaces";
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\/?#\s]*@/.test(text)) {
+        return "The server URL cannot contain a username or password";
+    }
     if (parseServerUrl(text) === null) return "Use an http:// or https:// URL, for example http://127.0.0.1:8080/v1";
     return "";
 }

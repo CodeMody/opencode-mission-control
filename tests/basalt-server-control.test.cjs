@@ -46,6 +46,8 @@ function loadPlugin() {
     source = source.slice(0, closing) + `
     ctx.__test = {
         splitCommand,
+        serverUrlError,
+        parseServerUrl,
         sshTargetError,
         remoteMode,
         commandSpec,
@@ -152,6 +154,13 @@ async function main() {
 
     // --- Pure helpers ---
     assert.deepStrictEqual(test.splitCommand('ssh user@pc "a b"'), ["ssh", "user@pc", "a b"]);
+
+    // URL userinfo is rejected: credentials must never be embedded in the URL.
+    assert.strictEqual(test.serverUrlError("http://127.0.0.1:8080/v1"), "");
+    assert.notStrictEqual(test.serverUrlError("http://user:pass@127.0.0.1:8080/v1"), "");
+    assert.notStrictEqual(test.serverUrlError("http://user@127.0.0.1:8080/v1"), "");
+    assert.strictEqual(test.parseServerUrl("http://user@127.0.0.1:8080/v1"), null);
+    assert.notStrictEqual(test.parseServerUrl("http://127.0.0.1:8080/v1"), null);
     assert.strictEqual(test.sshTargetError(""), "");
     assert.strictEqual(test.sshTargetError("  codemody@pc2  "), "");
     assert.notStrictEqual(test.sshTargetError("user@pc two"), "");
