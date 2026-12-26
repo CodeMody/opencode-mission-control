@@ -61,7 +61,11 @@ toggle mechanism, and the `opencode-mission-control` rename. What stays
 branch-only: Basalt-shaped parsing (`/metrics` engine + hardware blocks,
 `/v1/status` model/KV-capacity fields, `prefill_tok_s_mean`), API-equivalent
 `$` estimates, model load/unload (`POST /v1/load` / `/v1/unload`), the web
-benchmark, and the `basalt-server-control` companion plugin.
+benchmark, and the `basalt-server-control` companion plugin. The branch has
+since picked up main's post-audit hardening (server-keyed last-good caches,
+backoff interval floor + recovery re-arm, record-before-commit ordering,
+index-based model-row keys, stats year clamp, tooltip coverage in the
+status-panel memo key), so the generic code matches main's audited version.
 
 ## Tests
 

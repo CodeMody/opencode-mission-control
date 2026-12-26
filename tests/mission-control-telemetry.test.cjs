@@ -74,6 +74,10 @@ function loadPlugin() {
         pollSeconds,
         tickSeconds,
         serverStore,
+        // Offline-backoff hooks: the effective delay and the streak behind it.
+        effectivePollSeconds,
+        getOfflineStreak: () => offlineStreak,
+        setOfflineStreak: (value) => { offlineStreak = value; },
     };
 ` + source.slice(closing);
 
@@ -247,6 +251,23 @@ async function main() {
     assert.strictEqual(test.readSettings().pollBackgroundIntervalSeconds, 300, "background interval clamps to maximum");
     test.serverStore.Set({ ...test.readSettings(), pollIntervalSeconds: 2, pollBackgroundIntervalSeconds: 15 });
 
+    // Offline backoff: doubles per failed probe, capped at 30 s, never faster
+    // than the configured interval, and disabled by the toggle.
+    assert.strictEqual(test.effectivePollSeconds(), 2, "streak 0 uses the configured interval");
+    test.setOfflineStreak(1);
+    assert.strictEqual(test.effectivePollSeconds(), 4);
+    test.setOfflineStreak(4);
+    assert.strictEqual(test.effectivePollSeconds(), 30);
+    test.setOfflineStreak(9);
+    assert.strictEqual(test.effectivePollSeconds(), 30, "the streak exponent caps at 4");
+    test.serverStore.Set({ ...test.readSettings(), pollIntervalSeconds: 60 });
+    test.setOfflineStreak(1);
+    assert.strictEqual(test.effectivePollSeconds(), 60, "backoff never polls faster than the configured interval");
+    test.serverStore.Set({ ...test.readSettings(), offlineBackoff: false });
+    assert.strictEqual(test.effectivePollSeconds(), 60, "the toggle disables backoff");
+    test.serverStore.Set({ ...test.readSettings(), pollIntervalSeconds: 2, offlineBackoff: true });
+    test.setOfflineStreak(0);
+
     // Available telemetry enriches, but does not replace, the model-list result.
     harness.resetRequests();
     harness.setHttp(routeResponder({
@@ -344,6 +365,13 @@ async function main() {
     ]);
     for (const request of harness.requests.filter((item) => !item.url.endsWith("/health"))) {
         assert.strictEqual(authorization(request), "Bearer synthetic-raw-key");
+    }
+    // Security: every probe is a GET to a documented read endpoint — never a
+    // write (no /load, /unload, /chat/completions) from this plugin.
+    for (const request of harness.requests) {
+        assert.strictEqual(request.method, "GET");
+        const requestPath = new URL(request.url).pathname;
+        assert(!/\/(load|unload|chat)(\/|$)/.test(requestPath), "forbidden endpoint probed: " + requestPath);
     }
     const availablePresentation = test.healthPresentation(available, endpoint);
     assert.strictEqual(availablePresentation.label, "Online");
@@ -644,7 +672,7 @@ async function main() {
 
     // Regression: a workspace read reporting an error fails even when text is
     // present, so absolute paths fall back to the bounded process reader.
-    harness.setWorkspace(async () => ({ text: "", error: "denied" }));
+    harness.setWorkspace(async () => ({ text: "API_KEY=synthetic-partial-content\n", error: "denied" }));
     harness.setProcess(async () => ({ ok: true, stdout: "API_KEY=synthetic-fallback-key\n", stderr: "" }));
     const deniedAbsolute = await test.resolveApiKey({
         apiKey: "synthetic-raw-key",
