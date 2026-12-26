@@ -1,9 +1,9 @@
 # Basalt branch
 
 Everything Basalt-related built on top of Mission Control 1.22.0 (26 Dec 2026).
-The plugin files here are byte-identical to the versions installed and tested
-live on the author's machine (Mission Control 1.23.0, Basalt Server Control
-1.2.0).
+The plugin files here mirror the versions installed and tested live on the
+author's machine (Mission Control 1.23.0), plus the Basalt Server Control
+1.2.0 SSH-target extension added on this branch.
 
 ## Mission Control (`init.js`, `plugin.toml`) — v1.23.0
 
@@ -30,10 +30,10 @@ live on the author's machine (Mission Control 1.23.0, Basalt Server Control
   sessions, opened from the dashboard header.
 - On/off toggles for all of the above in Settings → FEATURES (default on).
 
-The plugin identity was renamed to `opencode-mission-control`
-(`OpenCode Mission Control`) to avoid collisions with the author's local
-plugin of the same name; all `mission-control-*` UI keys were renamed to
-match. The telemetry test expectations were updated accordingly.
+The plugin identity is `opencode-mission-control` (`OpenCode Mission Control`);
+all `mission-control-*` UI keys were renamed to match, and the telemetry test
+expectations were updated accordingly. This rename is canonical on main as of
+1.23.0 — the plugin id now matches the repository name.
 
 ## Basalt Server Control (`basalt-server-control/`)
 
@@ -49,6 +49,19 @@ invocation uses `BatchMode` and `ConnectTimeout` so a detached launch can
 never hang on a prompt, the remote command travels as a single argument so
 the remote shell parses it, and ssh exit code 255 surfaces as a targeted
 error toast. Capabilities: `network`, `process`.
+
+## Relation to main
+
+Main has since taken this branch's generic feature set: configurable probe
+intervals, offline backoff, the dual-memo session bar (with the status-panel
+version key covering the hover tooltip, so it is never stale), dashboard
+last-good caching, the render error boundary, the perf line, perf history,
+threshold warnings, the all-models dialog, the Stats dialog, the FEATURES
+toggle mechanism, and the `opencode-mission-control` rename. What stays
+branch-only: Basalt-shaped parsing (`/metrics` engine + hardware blocks,
+`/v1/status` model/KV-capacity fields, `prefill_tok_s_mean`), API-equivalent
+`$` estimates, model load/unload (`POST /v1/load` / `/v1/unload`), the web
+benchmark, and the `basalt-server-control` companion plugin.
 
 ## Tests
 
