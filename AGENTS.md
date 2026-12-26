@@ -68,9 +68,16 @@ Full threat model: `docs/SECURITY.md`. These review fixes must survive any edit:
   jitter must never rebuild the Tasks box; the status panel's key covers the
   hover tooltip (`help`) so the panel is never stale.
 - Dashboard tiles render last-good payloads (stats/VCS/git) while a refetch is
-  in flight, and the dashboard render sits behind an error boundary: a tile
-  error shows a message instead of blanking the slot.
+  in flight — an errored resource is never masked with stale data, and a
+  cached payload never crosses host servers (`serverKey`) or directories. The
+  dashboard render sits behind an error boundary: a tile error shows a message
+  instead of blanking the slot.
+- The perf sample and threshold warnings are recorded BEFORE `setHealth()`
+  commits: the commit fires `changed`, and a render must never observe health
+  without the matching history sample.
 - Sibling nodes need stable unique keys (e.g. `opencode-mission-control-subagent-row-<key>`).
+  Keys built from server-provided ids (model rows) use indices instead — ids
+  can collide when concatenated; render them as text only.
 - `changed.Fire()` on task refetch fires only when cached task content actually
   changes (`previous.sig !== next.sig`); identical refetches must not redraw.
 

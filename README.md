@@ -105,10 +105,11 @@ the configured server exposes telemetry endpoints (`/health`, `/v1/status`,
 
 The server tile and the session bar show a compact perf line from
 `/v1/status` and `/metrics`: the running model (when the server reports one),
-live generation and prefill tokens/s, last-request rates, best decode/prefill
-rates, and KV capacity. Below it, a history line and sparkline keep the last
-20 perf samples (gen/prefill rates) so short bursts and idle periods are
-visible at a glance.
+live generation and prefill tokens/s, or the last-request rates when idle.
+Best decode/prefill rates and KV capacity live in the tile's tooltip and
+detail lines. Below it, a history line and sparkline keep the last 20 perf
+samples (gen/prefill rates) so short bursts and idle periods are visible at
+a glance.
 
 ### Threshold warnings
 
@@ -135,8 +136,9 @@ Probe intervals are configurable in the settings dialog: **Update interval**
 update interval** (default 15 s, range 5–300) otherwise; the next probe is
 scheduled from the start of the previous one. While the server is
 unreachable, the delay doubles each failed probe (exponential backoff, capped
-at 30 s) and resets on the first successful probe; turning **Offline
-backoff** off keeps the fixed interval.
+at 30 s and never shorter than the configured interval) and resets on the
+first successful probe; turning **Offline backoff** off keeps the fixed
+interval.
 
 ## Stats dialog
 
@@ -158,7 +160,7 @@ toasts.
 | Perf history | The history line and sparkline on the server tile and session bar. |
 | Threshold warnings | The GPU temp / VRAM / KV / queue warnings and their toasts. |
 | All models button | The **All models…** button on the server tile. |
-| Offline backoff | Exponential probe delay while the server is unreachable (capped at 30 s). |
+| Offline backoff | Exponential probe delay while the server is unreachable (capped at 30 s, never below the configured interval). |
 
 ## Installation
 
@@ -283,8 +285,8 @@ Polling runs every 2 seconds while a dashboard route is visible and every 15
 seconds otherwise (both configurable in the settings dialog; see
 [Configuration](#configuration)), scheduled from the start of the previous
 probe. While the server is unreachable, the delay doubles each failed probe
-up to a 30-second cap when **Offline backoff** is enabled. The UI ticks every
-30/60 seconds respectively.
+up to a 30-second cap — never shorter than the configured interval — when
+**Offline backoff** is enabled. The UI ticks every 30/60 seconds respectively.
 
 ## Telemetry endpoints (optional)
 
