@@ -116,6 +116,10 @@ assert.strictEqual(test.parseServerUrl("http://fe80.example.com/v1"), null);
 assert.strictEqual(test.parseServerUrl("http://010.010.010.010/v1"), null);
 assert.strictEqual(test.parseServerUrl("http://[fe80::1]:8080/v1") !== null, true);
 assert.strictEqual(test.parseServerUrl("http://[febf::1]:8080/v1") !== null, true);
+assert.strictEqual(test.parseServerUrl("http://0x7f.0.0.1/v1"), null);
+assert.strictEqual(test.parseServerUrl("http://0177.0.0.1/v1"), null);
+assert.strictEqual(test.parseServerUrl("http://127.1/v1"), null);
+assert.strictEqual(test.parseServerUrl("http://2130706433/v1"), null);
 
 // Commands: legitimate absolute-path batch/exe commands accepted.
 assert.strictEqual(test.commandError("D:\\Basalt\\launchers\\start-basalt-all.cmd"), "");
@@ -136,6 +140,8 @@ assert.strictEqual(test.commandSpec("D:\\x.cmd & calc.exe"), null);
 assert(test.commandError("D:\\x.cmd %PATH%") !== "");
 assert(test.commandError("D:\\x.cmd !VAR!") !== "");
 assert.strictEqual(test.commandSpec("D:\\x.cmd %PATH%"), null);
+assert(test.commandError("C:\\Windows\\System32\\cmd.exe /c start-server.cmd") !== "");
+assert.strictEqual(test.commandSpec("C:\\Windows\\System32\\cmd.exe /c start-server.cmd"), null);
 
 // Commands: bare/relative program names rejected (PATH hijack surface).
 assert(test.commandError("start-basalt-all.cmd") !== "");

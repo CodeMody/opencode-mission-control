@@ -152,9 +152,12 @@ function parseAuthority(authority) {
         }
     }
     if (host === "") return null;
-    // Non-canonical IPv4 (leading zeros are read as octal by URL parsers)
-    // is rejected outright rather than reinterpreted.
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(host) && host.split(".").some((p) => p.length > 1 && p.charAt(0) === "0")) return null;
+    // IP-like hosts must be canonical dotted-decimal quads with no leading
+    // zeros. URL parsers also accept hex (0x7f.0.0.1), octal (0177.0.0.1),
+    // shortened (127.1) and single-number (2130706433) forms, which would
+    // make the plugin's private-host verdict disagree with the request.
+    if (/^(0[xX]|\d)[0-9a-fA-FxX.]*$/.test(host) &&
+        !/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(host)) return null;
     if (port !== "") {
         if (!/^\d+$/.test(port)) return null;
         const n = Number(port);
@@ -233,6 +236,12 @@ function commandError(command, remote) {
     const program = tokens[0];
     if (!/^[A-Za-z]:[\\/]/.test(program) && !program.startsWith("\\\\") && !program.startsWith("/")) {
         return "The command program must be an absolute path (for example D:\\Basalt\\launchers\\start-basalt-all.cmd)";
+    }
+    // Batch files already go through `start`; a shell as the program itself
+    // would reintroduce the command-string parsing this validation removes.
+    const programName = program.split(/[\\/]/).pop().toLowerCase();
+    if (programName === "cmd.exe" || programName === "command.com") {
+        return "Shell interpreters (cmd.exe, command.com) cannot be the launch or stop program; use the script or executable directly";
     }
     return "";
 }

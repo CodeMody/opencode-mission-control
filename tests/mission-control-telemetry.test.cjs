@@ -685,6 +685,13 @@ async function main() {
     assert.strictEqual(test.parseServerUrl("http://010.010.010.010/v1"), null);
     assert.strictEqual(test.parseServerUrl("http://[fe80::1]:8080/v1") !== null, true);
     assert.strictEqual(test.parseServerUrl("http://[febf::1]:8080/v1") !== null, true);
+    // Non-canonical IP forms (hex, octal, shortened, single-number) rejected.
+    assert.strictEqual(test.parseServerUrl("http://0x7f.0.0.1/v1"), null);
+    assert.strictEqual(test.parseServerUrl("http://0177.0.0.1/v1"), null);
+    assert.strictEqual(test.parseServerUrl("http://127.1/v1"), null);
+    assert.strictEqual(test.parseServerUrl("http://2130706433/v1"), null);
+    assert.strictEqual(test.parseServerUrl("https://0x08080808/v1"), null);
+    assert.strictEqual(test.parseServerUrl("https://cafe.example.test/v1") !== null, true);
     assert(cleanEndpoint !== null);
     assert.strictEqual(cleanEndpoint.host, "example.test:8080");
     assert(!cleanEndpoint.raw.includes("@"));
