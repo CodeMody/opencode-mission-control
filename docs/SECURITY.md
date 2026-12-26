@@ -22,9 +22,19 @@ reads, and never logs or renders secrets.
 
 ### Storage
 
-- Settings (`url`, `apiKey`, `envFile`, `envKey`) are persisted in the plugin's
-  `server` store — OpenCode's local plugin storage on the user's machine.
-  They are never written into repository files.
+- Non-secret settings (`url`, `envFile`, `envKey`, intervals, feature
+  toggles) are persisted in the plugin's `server` store — OpenCode's local
+  plugin storage on the user's machine. They are never written into
+  repository files.
+- **The raw API key is stored in the OS-backed `Secrets` service** (macOS
+  Keychain, Windows Credential Manager, Linux Secret Service, namespaced
+  per plugin), never in the plaintext store. A key written by an older
+  version is migrated to the keyring on first use and the store field is
+  cleared. If no keyring backend is available, the store field is used as a
+  last-resort fallback; if the keyring exists but rejects a write, the key
+  is not persisted anywhere (fail closed).
+- API keys containing whitespace or control characters are rejected, so a
+  key can never corrupt the `Authorization` header.
 - The API key field is a masked (secure) input.
 - **No real credentials should ever be committed to this repository** or any
   repository: no `.env` files, no keys, no settings dumps containing secrets.
@@ -160,8 +170,27 @@ server. Its security rules mirror the above:
   files run through `cmd.exe /d /s /c start "" <program> <args>` with the
   tokenized arguments passed as an array; other programs run directly,
   detached.
-- The API key field is masked, and probes send the key only to the
-  configured server's `/models` endpoint.
+- The API key field is masked and the key is stored in the OS-backed
+  `Secrets` service (same migration/fail-closed rules as Mission Control);
+  probes send the key only to the configured server's `/models` endpoint.
+- The SSH identity file path is validated: no leading dash (option
+  injection into `ssh -i`) and no control characters.
+
+## Residual risks (host-imposed, not fixable in the plugin)
+
+- **HTTP redirects.** `HttpRequest` has no redirect control, so if the host
+  follows redirects, an authenticated request could be redirected to another
+  host. The HTTPS-for-public-hosts rule limits the blast radius; a server
+  that redirects should be treated as untrusted.
+- **TLS verification and certificate pinning** are host-imposed; the plugin
+  cannot pin certificates through `Http.FetchAsync`.
+- **PATH resolution** of `head`, `powershell.exe`, and `ssh` is host-imposed
+  (no absolute-path API); exploiting it requires local code-execution
+  privilege already.
+- **Plain HTTP on private networks** is cleartext by design for local
+  servers; keep the server on a trusted LAN.
+- **Non-secret settings** (URL, env-file path) remain in the plaintext
+  plugin store; they carry no credential material themselves.
 
 Covered by `basalt-server-control/tests/security.test.cjs`.
 

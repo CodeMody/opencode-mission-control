@@ -3,7 +3,7 @@ name = "OpenCode Mission Control"
 version = "1.23.0"
 contract = "1.22"
 description = "Generic OpenAI-compatible server connection with raw API key or env-file credentials at any full path, active model and agent, workspace git state, and 7-day activity"
-capabilities = ["network", "process"]
+capabilities = ["network", "process", "secrets"]
 
 [[stores]]
 name = "server"

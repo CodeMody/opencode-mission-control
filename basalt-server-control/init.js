@@ -286,6 +286,75 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
+    // Raw API keys belong in the OS-backed Secrets service, never in the
+    // plaintext plugin store. The plaintext store field is only a legacy
+    // fallback for hosts without a keyring backend; a legacy key is migrated
+    // to the keyring on first use and the store field is cleared. Fail
+    // closed: when a keyring exists but a write fails, the key is not
+    // persisted anywhere.
+    const API_KEY_SECRET_KEY = "api-key";
+
+    function getSecretsService() {
+        try {
+            return ctx.GetService("Secrets");
+        } catch (err) {
+            return null;
+        }
+    }
+
+    function secretsAvailable() {
+        const svc = getSecretsService();
+        return !!svc && typeof svc.Available === "function" && svc.Available() === true &&
+            typeof svc.GetAsync === "function" && typeof svc.SetAsync === "function" &&
+            typeof svc.DeleteAsync === "function";
+    }
+
+    async function readSecretApiKey() {
+        if (!secretsAvailable()) return null;
+        try {
+            const value = await getSecretsService().GetAsync(API_KEY_SECRET_KEY);
+            return typeof value === "string" ? value : null;
+        } catch (err) {
+            return null;
+        }
+    }
+
+    async function writeSecretApiKey(value) {
+        if (!secretsAvailable()) return false;
+        try {
+            return (await getSecretsService().SetAsync(API_KEY_SECRET_KEY, value)) === true;
+        } catch (err) {
+            return false;
+        }
+    }
+
+    async function deleteSecretApiKey() {
+        if (!secretsAvailable()) return;
+        try {
+            await getSecretsService().DeleteAsync(API_KEY_SECRET_KEY);
+        } catch (err) {
+            // Best effort: a stale keyring entry is overwritten on next save.
+        }
+    }
+
+    function apiKeyError(raw) {
+        const value = textOf(raw);
+        if (/[\s\u0000-\u001f\u007f]/.test(value)) {
+            return "The API key cannot contain spaces or control characters";
+        }
+        return "";
+    }
+
+    // The identity file is passed to ssh as the `-i` argument; it must never
+    // look like an option (leading dash) or carry control characters.
+    function sshKeyPathError(raw) {
+        const text = textOf(raw).trim();
+        if (text === "") return "";
+        if (text.charAt(0) === "-") return "The SSH identity file path cannot start with a dash";
+        if (/[\u0000-\u001f\u007f]/.test(text)) return "The SSH identity file path cannot contain control characters";
+        return "";
+    }
+
     function readSettings() {
         let raw = null;
         try { raw = settingsStore.Get(); } catch (err) { raw = null; }
@@ -309,9 +378,17 @@ module.exports = plugin.defineWindow((ctx) => {
         if (closeEditor.Text() !== s.stop) closeEditor.SetText(s.stop);
     }
 
+    // The raw key lives in the OS keyring, not the store, so load it into
+    // the editor asynchronously when the dialog opens.
+    async function loadApiKeyIntoEditor() {
+        const value = await readSecretApiKey();
+        if (value !== null && value !== apiKeyEditor.Text()) apiKeyEditor.SetText(value);
+    }
+
     function openSettingsDialog() {
         if (disposed) return;
         syncEditors();
+        loadApiKeyIntoEditor().catch(() => {});
         dialogChanged.Fire();
         try {
             Dialog.Open(SETTINGS_DIALOG_ID);
@@ -320,29 +397,61 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    function saveSettings() {
+    // Resolves the API key for a probe: keyring first, legacy plaintext
+    // store field as fallback (migrated to the keyring on first use).
+    async function currentApiKey(settings) {
+        const secret = await readSecretApiKey();
+        if (secret !== null) return secret.trim();
+        const legacy = textOf(settings.apiKey).trim();
+        if (legacy !== "" && secretsAvailable()) {
+            try {
+                if (await writeSecretApiKey(legacy)) {
+                    settingsStore.Set(Object.assign({}, readSettings(), { apiKey: "" }));
+                }
+            } catch (err) {
+                // Keep using the legacy value for this probe.
+            }
+        }
+        return legacy;
+    }
+
+    async function saveSettings() {
         const rawUrl = urlEditor.Text();
         const remote = sshTargetEditor.Text().trim() !== "";
         if (serverUrlError(rawUrl) !== "" || sshTargetError(sshTargetEditor.Text()) !== "" ||
+            sshKeyPathError(sshKeyEditor.Text()) !== "" ||
+            apiKeyError(apiKeyEditor.Text().trim()) !== "" ||
             commandError(launchEditor.Text(), remote) !== "" ||
             (closeEditor.Text().trim() !== "" && commandError(closeEditor.Text(), remote) !== "")) {
             dialogChanged.Fire();
             return false;
         }
+        const apiKey = apiKeyEditor.Text().trim();
         const next = {
             url: normalizeBaseUrl(rawUrl),
-            apiKey: apiKeyEditor.Text().trim(),
+            // The key itself goes to the OS keyring when one exists; the
+            // plaintext store field is only a fallback for keyring-less hosts.
+            apiKey: secretsAvailable() ? "" : apiKey,
             sshTarget: sshTargetEditor.Text().trim(),
             sshKeyPath: sshKeyEditor.Text().trim(),
             launch: launchEditor.Text().trim(),
             stop: closeEditor.Text().trim(),
         };
         const previous = readSettings();
-        const same = previous.url === next.url && previous.apiKey === next.apiKey &&
+        const same = previous.url === next.url &&
             previous.sshTarget === next.sshTarget && previous.sshKeyPath === next.sshKeyPath &&
             previous.launch === next.launch && previous.stop === next.stop;
         if (!same) {
             try { settingsStore.Set(next); } catch (err) { /* keep going; re-probe below */ }
+        }
+        if (secretsAvailable()) {
+            if (apiKey === "") {
+                await deleteSecretApiKey();
+            } else if (!(await writeSecretApiKey(apiKey))) {
+                // Fail closed: the key was not stored anywhere.
+                Toast.Error("Could not save API key", "The OS keyring rejected the key; it was not stored");
+                return false;
+            }
         }
         dialogChanged.Fire();
         requestHealth();
@@ -435,7 +544,7 @@ module.exports = plugin.defineWindow((ctx) => {
             result = { state: "invalid" };
         } else {
             try {
-                result = await probeServer(endpoint, current.apiKey);
+                result = await probeServer(endpoint, await currentApiKey(current));
             } catch (err) {
                 result = { state: "offline" };
             }
@@ -704,6 +813,7 @@ module.exports = plugin.defineWindow((ctx) => {
         return view.Memo("basalt-server-control-settings", version, () => {
             const err = serverUrlError(urlEditor.Text());
             const targetErr = sshTargetError(sshTargetEditor.Text());
+            const keyPathErr = sshKeyPathError(sshKeyEditor.Text());
             const remoteActive = sshTargetEditor.Text().trim() !== "";
             const remoteLabel = sshTargetEditor.Text().trim();
             const launchErr = commandError(launchEditor.Text(), remoteActive);
@@ -743,7 +853,7 @@ module.exports = plugin.defineWindow((ctx) => {
                             icon: "lock",
                             placeholder: "Optional",
                         }),
-                        "Optional bearer token sent to /models. Stored locally in OpenCode's plugin store."
+                        "Optional bearer token sent to /models. Stored in the OS keyring (Secrets service) when available."
                     ),
                     fieldGroup(
                         "SSH TARGET",
@@ -774,8 +884,10 @@ module.exports = plugin.defineWindow((ctx) => {
                             mono: true,
                             icon: "lock",
                             placeholder: "~/.ssh/id_ed25519",
+                            invalid: keyPathErr !== "",
                         }),
-                        "Optional path to an SSH private key, used only when an SSH target is set. Leave empty to use your ssh-agent and default keys."
+                        keyPathErr !== "" ? keyPathErr : "Optional path to an SSH private key, used only when an SSH target is set. Leave empty to use your ssh-agent and default keys.",
+                        keyPathErr !== ""
                     ),
                     fieldGroup(
                         "LAUNCH COMMAND",
@@ -826,7 +938,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         key: "basalt-server-control-settings-save",
                         text: "Save",
                         variant: "contrast",
-                        disabled: err !== "" || targetErr !== "" || launchErr !== "" || closeErr !== "",
+                        disabled: err !== "" || targetErr !== "" || keyPathErr !== "" || launchErr !== "" || closeErr !== "",
                         onPress: view.Handler(() => { saveSettings(); }),
                     }),
                 ]),

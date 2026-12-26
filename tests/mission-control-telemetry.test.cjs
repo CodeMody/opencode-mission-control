@@ -86,6 +86,7 @@ function loadPlugin() {
     const processCalls = [];
     const slots = [];
     const stores = new Map();
+    const secrets = new Map();
     let httpResponder = async () => response({ error: "not configured" }, 404);
     let workspaceResponder = async () => ({ text: "", error: "not found" });
     let processResponder = async () => ({ ok: true, stdout: "", stderr: "" });
@@ -132,6 +133,12 @@ function loadPlugin() {
                 if (!stores.has(name)) stores.set(name, store(initial));
                 return stores.get(name);
             },
+        },
+        Secrets: {
+            Available: () => true,
+            async GetAsync(key) { return secrets.has(key) ? secrets.get(key) : null; },
+            async SetAsync(key, value) { secrets.set(key, value); return true; },
+            async DeleteAsync(key) { secrets.delete(key); return true; },
         },
         System: { Now: () => 1700000000000, UtcOffset: () => 0, CopyText() {} },
         Theme: { Current: () => ({ id: "default" }) },
@@ -199,6 +206,7 @@ function loadPlugin() {
         processCalls,
         slots,
         services,
+        secrets,
         uiCalls,
         setHttp(responder) { httpResponder = responder; },
         setWorkspace(responder) { workspaceResponder = responder; },
@@ -954,6 +962,21 @@ async function main() {
         pollPhase = "";
         test.changed.Disconnect(pollCapture);
     }
+
+    // Security: raw API keys live in the OS keyring (Secrets), not the
+    // plaintext store. A legacy store key is used once, migrated to the
+    // keyring, and the store field is cleared.
+    harness.secrets.clear();
+    test.serverStore.Set({ ...test.readSettings(), apiKey: "synthetic-legacy-key" });
+    const migrated = await test.resolveApiKey(test.readSettings());
+    assert.deepStrictEqual(migrated, { value: "synthetic-legacy-key", error: "" });
+    assert.strictEqual(harness.secrets.get("api-key"), "synthetic-legacy-key");
+    assert.strictEqual(test.readSettings().apiKey, "", "legacy plaintext key cleared after migration");
+    // The keyring value wins over any lingering store value.
+    harness.secrets.set("api-key", "synthetic-keyring-key");
+    test.serverStore.Set({ ...test.readSettings(), apiKey: "synthetic-stale-key" });
+    const fromKeyring = await test.resolveApiKey(test.readSettings());
+    assert.deepStrictEqual(fromKeyring, { value: "synthetic-keyring-key", error: "" });
 
     console.log("Mission Control telemetry mocked validation passed: " + pluginPath);
 }

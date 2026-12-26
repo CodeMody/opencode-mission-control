@@ -41,10 +41,11 @@ let source = fs.readFileSync(pluginPath, "utf8");
 const closing = source.lastIndexOf("\n});");
 assert(closing >= 0, "plugin setup closing not found");
 source = source.slice(0, closing) + `
-    ctx.__test = { parseServerUrl, serverUrlError, commandError, commandSpec, splitCommand };
+    ctx.__test = { parseServerUrl, serverUrlError, commandError, commandSpec, splitCommand, currentApiKey, apiKeyError, sshKeyPathError, readSettings, settingsStore };
 ` + source.slice(closing);
 
 const stores = new Map();
+const secrets = new Map();
 const ui = new Proxy({}, {
     get(_target, name) {
         return (...args) => ({ node: String(name) });
@@ -55,6 +56,12 @@ const services = {
     Dialog: { Open() {}, Close() {}, IsOpen() { return false; } },
     Http: { FetchAsync: async () => ({ ok: false, status: 0, headers: {}, json: null, text: "" }) },
     Process: { Spawn() { return { Exited: signal() }; }, RunAsync: async () => ({ ok: false, stdout: "" }) },
+    Secrets: {
+        Available: () => true,
+        async GetAsync(key) { return secrets.has(key) ? secrets.get(key) : null; },
+        async SetAsync(key, value) { secrets.set(key, value); return true; },
+        async DeleteAsync(key) { secrets.delete(key); return true; },
+    },
     Store: { Value(name, initial) { if (!stores.has(name)) stores.set(name, store(initial)); return stores.get(name); } },
     System: { Now: () => Date.now() },
     Toast: { Error() {}, Info() {}, Success() {}, Warning() {} },
@@ -144,4 +151,24 @@ const remoteSpec = test.commandSpec("bash -lc 'start-server && wait'", { target:
 assert(remoteSpec && remoteSpec.spec.program === "ssh", "remote command wraps in ssh");
 assert.strictEqual(test.commandSpec("bash -lc 'x'", null), null, "bare program rejected locally");
 
+(async () => {
+// API keys: keyring first, legacy store key migrated once and cleared.
+test.settingsStore.Set({ ...test.readSettings(), apiKey: "synthetic-legacy-key" });
+assert.strictEqual(await test.currentApiKey(test.readSettings()), "synthetic-legacy-key");
+assert.strictEqual(secrets.get("api-key"), "synthetic-legacy-key");
+assert.strictEqual(test.readSettings().apiKey, "", "legacy plaintext key cleared after migration");
+secrets.set("api-key", "synthetic-keyring-key");
+test.settingsStore.Set({ ...test.readSettings(), apiKey: "synthetic-stale-key" });
+assert.strictEqual(await test.currentApiKey(test.readSettings()), "synthetic-keyring-key");
+
+// API key and SSH identity file validation.
+assert.strictEqual(test.apiKeyError("sk-valid-key"), "");
+assert(test.apiKeyError("sk bad") !== "");
+assert(test.apiKeyError("sk\nbad") !== "");
+assert.strictEqual(test.sshKeyPathError(""), "");
+assert.strictEqual(test.sshKeyPathError("C:\\Users\\me\\.ssh\\id_ed25519"), "");
+assert(test.sshKeyPathError("-oProxyCommand=x") !== "");
+assert(test.sshKeyPathError("key\x01path") !== "");
+
 console.log("Basalt Server Control security validation passed: " + pluginPath);
+})().catch((error) => { console.error(error); process.exitCode = 1; });

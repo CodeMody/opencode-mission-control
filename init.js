@@ -670,10 +670,18 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
+    // The raw key lives in the OS keyring, not the store, so load it into
+    // the editor asynchronously when the dialog opens.
+    async function loadApiKeyIntoEditor() {
+        const value = await readSecretApiKey();
+        if (value !== null && value !== apiKeyEditor.Text()) apiKeyEditor.SetText(value);
+    }
+
     function openSettingsDialog() {
         if (disposed) return;
         syncEditors();
         syncFeatureDraft();
+        loadApiKeyIntoEditor().catch(() => {});
         dialogChanged.Fire();
         try {
             Dialog.Open(SETTINGS_DIALOG_ID);
@@ -682,13 +690,13 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    function saveSettings() {
+    async function saveSettings() {
         const rawUrl = urlEditor.Text();
         const rawEnvKey = envKeyEditor.Text();
         const envFile = envFileEditor.Text().trim();
         const pollIntervalRaw = pollIntervalEditor.Text();
         const pollBackgroundIntervalRaw = pollBackgroundIntervalEditor.Text();
-        const keyError = envFile !== "" ? envKeyError(rawEnvKey) : "";
+        const keyError = envFile !== "" ? envKeyError(rawEnvKey) : apiKeyError(apiKeyEditor.Text().trim());
         const pollIntervalErrorText = intervalError(pollIntervalRaw, MIN_POLL_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS);
         const pollBackgroundIntervalErrorText = intervalError(
             pollBackgroundIntervalRaw,
@@ -704,9 +712,12 @@ module.exports = plugin.defineWindow((ctx) => {
             dialogChanged.Fire();
             return false;
         }
+        const apiKey = apiKeyEditor.Text().trim();
         const next = {
             url: normalizeBaseUrl(rawUrl),
-            apiKey: apiKeyEditor.Text().trim(),
+            // The key itself goes to the OS keyring when one exists; the
+            // plaintext store field is only a fallback for keyring-less hosts.
+            apiKey: secretsAvailable() ? "" : apiKey,
             envFile: envFile,
             envKey: rawEnvKey.trim() !== "" ? rawEnvKey.trim() : "API_KEY",
             pollIntervalSeconds: intervalSetting(
@@ -732,7 +743,6 @@ module.exports = plugin.defineWindow((ctx) => {
         const previous = readSettings();
         const same =
             previous.url === next.url &&
-            previous.apiKey === next.apiKey &&
             previous.envFile === next.envFile &&
             previous.envKey === next.envKey &&
             previous.pollIntervalSeconds === next.pollIntervalSeconds &&
@@ -754,6 +764,15 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch (err) {
             Toast.Error("Could not save settings", messageOf(err));
             return false;
+        }
+        if (secretsAvailable()) {
+            if (apiKey === "") {
+                await deleteSecretApiKey();
+            } else if (!(await writeSecretApiKey(apiKey))) {
+                // Fail closed: the key was not stored anywhere.
+                Toast.Error("Could not save API key", "The OS keyring rejected the key; it was not stored");
+                return false;
+            }
         }
         const endpoint = parseServerUrl(next.url);
         Toast.Success("Server settings saved", endpoint ? endpoint.host : next.url);
@@ -1219,6 +1238,67 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
+    // Raw API keys belong in the OS-backed Secrets service (Keychain /
+    // Credential Manager / Secret Service), never in the plaintext plugin
+    // store. The plaintext store field is only a legacy fallback for hosts
+    // without a keyring backend; a legacy key is migrated to the keyring on
+    // first use and the store field is cleared. Fail closed: when a keyring
+    // exists but a write fails, the key is not persisted anywhere.
+    const API_KEY_SECRET_KEY = "api-key";
+
+    function getSecretsService() {
+        try {
+            return ctx.GetService("Secrets");
+        } catch (err) {
+            return null;
+        }
+    }
+
+    function secretsAvailable() {
+        const svc = getSecretsService();
+        return !!svc && typeof svc.Available === "function" && svc.Available() === true &&
+            typeof svc.GetAsync === "function" && typeof svc.SetAsync === "function" &&
+            typeof svc.DeleteAsync === "function";
+    }
+
+    async function readSecretApiKey() {
+        if (!secretsAvailable()) return null;
+        try {
+            const value = await getSecretsService().GetAsync(API_KEY_SECRET_KEY);
+            return typeof value === "string" ? value : null;
+        } catch (err) {
+            return null;
+        }
+    }
+
+    async function writeSecretApiKey(value) {
+        if (!secretsAvailable()) return false;
+        try {
+            return (await getSecretsService().SetAsync(API_KEY_SECRET_KEY, value)) === true;
+        } catch (err) {
+            return false;
+        }
+    }
+
+    async function deleteSecretApiKey() {
+        if (!secretsAvailable()) return;
+        try {
+            await getSecretsService().DeleteAsync(API_KEY_SECRET_KEY);
+        } catch (err) {
+            // Best effort: a stale keyring entry is overwritten on next save.
+        }
+    }
+
+    // API keys must not carry whitespace or control characters: they would
+    // corrupt the Authorization header and can hide what is actually sent.
+    function apiKeyError(raw) {
+        const value = textOf(raw);
+        if (/[\s\u0000-\u001f\u007f]/.test(value)) {
+            return "The API key cannot contain spaces or control characters";
+        }
+        return "";
+    }
+
     function isAbsoluteEnvPath(path) {
         return path.charAt(0) === "/" || path.charAt(0) === "\\" || /^[A-Za-z]:[\\/]/.test(path);
     }
@@ -1367,7 +1447,24 @@ module.exports = plugin.defineWindow((ctx) => {
                 return { value: "", error: "Could not read env file " + path };
             }
         }
-        const raw = textOf(settings.apiKey).trim();
+        const secret = await readSecretApiKey();
+        let raw;
+        if (secret !== null) {
+            raw = secret.trim();
+        } else {
+            raw = textOf(settings.apiKey).trim();
+            // One-time migration: a legacy plaintext store key moves to the
+            // keyring and the store field is cleared.
+            if (raw !== "" && secretsAvailable()) {
+                try {
+                    if (await writeSecretApiKey(raw)) {
+                        serverStore.Set(Object.assign({}, readSettings(), { apiKey: "" }));
+                    }
+                } catch (err) {
+                    // Keep using the legacy value for this probe.
+                }
+            }
+        }
         if (/^\{env:[A-Za-z_][A-Za-z0-9_]*\}$/.test(raw)) {
             return { value: "", error: "Replace the old environment-variable reference with an env file or raw API key" };
         }
