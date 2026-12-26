@@ -23,6 +23,7 @@ const DEFAULT_VRAM_THRESHOLD_PERCENT = 95;
 const MIN_PERCENT_THRESHOLD = 1;
 const MAX_PERCENT_THRESHOLD = 100;
 const DEFAULT_KV_THRESHOLD_PERCENT = 90;
+const DEFAULT_RAM_THRESHOLD_PERCENT = 90;
 const DEFAULT_QUEUE_THRESHOLD = 4;
 const MIN_QUEUE_THRESHOLD = 1;
 const MAX_QUEUE_THRESHOLD = 100;
@@ -553,6 +554,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const gpuTempThresholdEditor = ctx.CreateEditor(String(DEFAULT_GPU_TEMP_THRESHOLD_C));
     const vramThresholdEditor = ctx.CreateEditor(String(DEFAULT_VRAM_THRESHOLD_PERCENT));
     const kvThresholdEditor = ctx.CreateEditor(String(DEFAULT_KV_THRESHOLD_PERCENT));
+    const ramThresholdEditor = ctx.CreateEditor(String(DEFAULT_RAM_THRESHOLD_PERCENT));
     const queueThresholdEditor = ctx.CreateEditor(String(DEFAULT_QUEUE_THRESHOLD));
     const tasksStore = Store.Value("tasks", { expanded: false, selected: "" });
     const serverStore = Store.Value(SETTINGS_STORE, {
@@ -572,6 +574,7 @@ module.exports = plugin.defineWindow((ctx) => {
         gpuTempThresholdC: DEFAULT_GPU_TEMP_THRESHOLD_C,
         vramThresholdPercent: DEFAULT_VRAM_THRESHOLD_PERCENT,
         kvThresholdPercent: DEFAULT_KV_THRESHOLD_PERCENT,
+        ramThresholdPercent: DEFAULT_RAM_THRESHOLD_PERCENT,
         queueThreshold: DEFAULT_QUEUE_THRESHOLD,
     });
     const benchStore = Store.Value("bench", { runs: [] });
@@ -724,6 +727,12 @@ module.exports = plugin.defineWindow((ctx) => {
                 MIN_PERCENT_THRESHOLD,
                 MAX_PERCENT_THRESHOLD
             ),
+            ramThresholdPercent: intervalSetting(
+                obj.ramThresholdPercent,
+                DEFAULT_RAM_THRESHOLD_PERCENT,
+                MIN_PERCENT_THRESHOLD,
+                MAX_PERCENT_THRESHOLD
+            ),
             queueThreshold: intervalSetting(
                 obj.queueThreshold,
                 DEFAULT_QUEUE_THRESHOLD,
@@ -765,6 +774,9 @@ module.exports = plugin.defineWindow((ctx) => {
         if (kvThresholdEditor.Text() !== String(s.kvThresholdPercent)) {
             kvThresholdEditor.SetText(String(s.kvThresholdPercent));
         }
+        if (ramThresholdEditor.Text() !== String(s.ramThresholdPercent)) {
+            ramThresholdEditor.SetText(String(s.ramThresholdPercent));
+        }
         if (queueThresholdEditor.Text() !== String(s.queueThreshold)) {
             queueThresholdEditor.SetText(String(s.queueThreshold));
         }
@@ -801,6 +813,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const gpuTempThresholdRaw = gpuTempThresholdEditor.Text();
         const vramThresholdRaw = vramThresholdEditor.Text();
         const kvThresholdRaw = kvThresholdEditor.Text();
+        const ramThresholdRaw = ramThresholdEditor.Text();
         const queueThresholdRaw = queueThresholdEditor.Text();
         const keyError = envFile !== "" ? envKeyError(rawEnvKey) : apiKeyError(apiKeyEditor.Text().trim());
         const pollIntervalErrorText = intervalError(pollIntervalRaw, MIN_POLL_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS);
@@ -817,6 +830,7 @@ module.exports = plugin.defineWindow((ctx) => {
         );
         const vramThresholdErrorText = thresholdError(vramThresholdRaw, MIN_PERCENT_THRESHOLD, MAX_PERCENT_THRESHOLD, "%");
         const kvThresholdErrorText = thresholdError(kvThresholdRaw, MIN_PERCENT_THRESHOLD, MAX_PERCENT_THRESHOLD, "%");
+        const ramThresholdErrorText = thresholdError(ramThresholdRaw, MIN_PERCENT_THRESHOLD, MAX_PERCENT_THRESHOLD, "%");
         const queueThresholdErrorText = thresholdError(queueThresholdRaw, MIN_QUEUE_THRESHOLD, MAX_QUEUE_THRESHOLD, "queued requests");
         if (
             serverUrlError(rawUrl) !== "" ||
@@ -826,6 +840,7 @@ module.exports = plugin.defineWindow((ctx) => {
             gpuTempThresholdErrorText !== "" ||
             vramThresholdErrorText !== "" ||
             kvThresholdErrorText !== "" ||
+            ramThresholdErrorText !== "" ||
             queueThresholdErrorText !== ""
         ) {
             dialogChanged.Fire();
@@ -876,6 +891,12 @@ module.exports = plugin.defineWindow((ctx) => {
                 MIN_PERCENT_THRESHOLD,
                 MAX_PERCENT_THRESHOLD
             ),
+            ramThresholdPercent: intervalSetting(
+                ramThresholdRaw,
+                DEFAULT_RAM_THRESHOLD_PERCENT,
+                MIN_PERCENT_THRESHOLD,
+                MAX_PERCENT_THRESHOLD
+            ),
             queueThreshold: intervalSetting(
                 queueThresholdRaw,
                 DEFAULT_QUEUE_THRESHOLD,
@@ -900,6 +921,7 @@ module.exports = plugin.defineWindow((ctx) => {
             previous.gpuTempThresholdC === next.gpuTempThresholdC &&
             previous.vramThresholdPercent === next.vramThresholdPercent &&
             previous.kvThresholdPercent === next.kvThresholdPercent &&
+            previous.ramThresholdPercent === next.ramThresholdPercent &&
             previous.queueThreshold === next.queueThreshold;
         // Update the keyring BEFORE committing the store: Store.Set fires
         // Changed and can start a health probe immediately, and a probe
@@ -2183,6 +2205,9 @@ module.exports = plugin.defineWindow((ctx) => {
     kvThresholdEditor.Changed.Connect(() => {
         if (!disposed) dialogChanged.Fire();
     });
+    ramThresholdEditor.Changed.Connect(() => {
+        if (!disposed) dialogChanged.Fire();
+    });
     queueThresholdEditor.Changed.Connect(() => {
         if (!disposed) dialogChanged.Fire();
     });
@@ -2195,6 +2220,7 @@ module.exports = plugin.defineWindow((ctx) => {
     gpuTempThresholdEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
     vramThresholdEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
     kvThresholdEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
+    ramThresholdEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
     queueThresholdEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
 
     serverStore.Changed.Connect(() => {
@@ -2298,8 +2324,9 @@ module.exports = plugin.defineWindow((ctx) => {
         return parts;
     }
 
-    // Four threshold warnings, computed from fields the probe already parses.
-    // Thresholds come from settings; defaults are 85 °C / 95 % / 90 % / 4.
+    // Five threshold warnings, computed from fields the probe already parses.
+    // Thresholds come from settings; defaults are 85 °C / 95 % VRAM / 90 % KV /
+    // 90 % RAM / 4 queued.
     function healthWarnings(h) {
         if (!isRecord(h) || h.state !== "online") return [];
         const thresholds = readSettings();
@@ -2322,6 +2349,12 @@ module.exports = plugin.defineWindow((ctx) => {
         const queued = finite(h.concurrencyQueued) !== null ? finite(h.concurrencyQueued) : finite(h.slotsQueued);
         if (queued !== null && queued >= thresholds.queueThreshold) {
             warnings.push({ id: "queue", text: queued + " queued" });
+        }
+        const ram = isRecord(h.ram) ? h.ram : null;
+        const ramUsed = ram ? finite(ram.usedGib) : null;
+        const ramTotal = ram ? finite(ram.totalGib) : null;
+        if (ramUsed !== null && ramTotal !== null && ramTotal > 0 && ramUsed / ramTotal >= thresholds.ramThresholdPercent / 100) {
+            warnings.push({ id: "ram", text: "RAM " + Math.round((ramUsed / ramTotal) * 100) + "% full" });
         }
         return warnings;
     }
@@ -2723,14 +2756,39 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         const uptime = fmtDuration(h.uptimeSeconds);
         if (uptime !== "") hiddenHelp.push("up " + uptime);
+        // Dedicated memory line (visible in the session panel and the
+        // dashboard tile, not tooltip-only): VRAM and host RAM with their
+        // fill percentages, flagged once either is within 10 points of
+        // its warning threshold so a near-limit state is visible before
+        // the threshold warning itself fires.
+        const memoryThresholds = readSettings();
+        const memoryParts = [];
+        let memoryNearLimit = false;
+        if (isRecord(h.gpu)) {
+            const usedMib = finite(h.gpu.usedMib);
+            const totalMib = finite(h.gpu.totalMib);
+            if (usedMib !== null && totalMib !== null && totalMib > 0) {
+                const pct = Math.round((usedMib / totalMib) * 100);
+                memoryParts.push("VRAM " + fmtGb(usedMib) + "/" + fmtGb(totalMib) + " (" + pct + "%)");
+                if (pct >= memoryThresholds.vramThresholdPercent - 10) memoryNearLimit = true;
+            }
+        }
         if (isRecord(h.ram)) {
             const used = finite(h.ram.usedGib);
             const total = finite(h.ram.totalGib);
-            if (used !== null || total !== null) {
-                hiddenHelp.push(
+            if (used !== null && total !== null && total > 0) {
+                const pct = Math.round((used / total) * 100);
+                memoryParts.push("RAM " + trimNumber(used) + "/" + trimNumber(total) + " GiB (" + pct + "%)");
+                if (pct >= memoryThresholds.ramThresholdPercent - 10) memoryNearLimit = true;
+            } else if (used !== null || total !== null) {
+                memoryParts.push(
                     "RAM " + (used !== null ? trimNumber(used) : "?") + "/" + (total !== null ? trimNumber(total) : "?") + " GiB"
                 );
             }
+        }
+        if (memoryParts.length > 0) {
+            out.memory = memoryParts.join(" · ");
+            if (memoryNearLimit) out.memoryNearLimit = true;
         }
         if (hardwareParts.length > 0) out.hardware = hardwareParts.join(" · ");
         appendHelp(hiddenHelp);
@@ -2905,6 +2963,11 @@ module.exports = plugin.defineWindow((ctx) => {
         if (readSettings().showPerfHistory) {
             const bars = perfHistoryBars();
             if (bars.length > 0) children.push(ui.row(BARS_STYLE, bars));
+        }
+        if (h.memory) {
+            children.push(
+                ui.text(h.memory, h.memoryNearLimit ? merge(DETAIL_STYLE, { color: "status-warning" }) : DETAIL_STYLE)
+            );
         }
         if (h.warnings) children.push(ui.text("⚠ " + h.warnings, merge(DETAIL_STYLE, { color: "status-warning" })));
         if (h.hardware) children.push(ui.text(h.hardware, DETAIL_STYLE));
@@ -3661,7 +3724,7 @@ module.exports = plugin.defineWindow((ctx) => {
         // Exactly the fields the status panel renders — the hover tooltip
         // (help) included, so the panel is never stale. Health data that
         // reaches none of them must not invalidate the memo.
-        let h = { label: "", sub: "", activity: "", perf: "", dot: "", quiet: false, help: "" };
+        let h = { label: "", sub: "", activity: "", perf: "", memory: "", memoryNearLimit: false, dot: "", quiet: false, help: "" };
         try {
             const settings = readSettings();
             const endpoint = parseServerUrl(settings.url);
@@ -3680,6 +3743,8 @@ module.exports = plugin.defineWindow((ctx) => {
             h.perf || "",
             h.warnings || "",
             h.history || "",
+            h.memory || "",
+            h.memoryNearLimit ? "near-limit" : "",
             h.dot || "",
             h.quiet ? "quiet" : "loud",
             h.help || "",
@@ -3789,6 +3854,20 @@ module.exports = plugin.defineWindow((ctx) => {
                 ui.text(
                     h.history,
                     merge(SUB_STYLE, { color: "text-muted", noWrap: false, truncate: false, wrap: true, key: "opencode-mission-control-status-history" })
+                )
+            );
+        }
+        if (h.memory) {
+            rightChildren.push(
+                ui.text(
+                    h.memory,
+                    merge(SUB_STYLE, {
+                        color: h.memoryNearLimit ? "status-warning" : "text-muted",
+                        noWrap: false,
+                        truncate: false,
+                        wrap: true,
+                        key: "opencode-mission-control-status-memory",
+                    })
                 )
             );
         }
@@ -4252,6 +4331,7 @@ module.exports = plugin.defineWindow((ctx) => {
             String(gpuTempThresholdEditor.Version()),
             String(vramThresholdEditor.Version()),
             String(kvThresholdEditor.Version()),
+            String(ramThresholdEditor.Version()),
             String(queueThresholdEditor.Version()),
             themeId(),
             localeId(),
@@ -4304,6 +4384,7 @@ module.exports = plugin.defineWindow((ctx) => {
             );
             const vramThresholdErr = thresholdError(vramThresholdEditor.Text(), MIN_PERCENT_THRESHOLD, MAX_PERCENT_THRESHOLD, "%");
             const kvThresholdErr = thresholdError(kvThresholdEditor.Text(), MIN_PERCENT_THRESHOLD, MAX_PERCENT_THRESHOLD, "%");
+            const ramThresholdErr = thresholdError(ramThresholdEditor.Text(), MIN_PERCENT_THRESHOLD, MAX_PERCENT_THRESHOLD, "%");
             const queueThresholdErr = thresholdError(
                 queueThresholdEditor.Text(),
                 MIN_QUEUE_THRESHOLD,
@@ -4470,6 +4551,23 @@ module.exports = plugin.defineWindow((ctx) => {
                         kvThresholdErr !== ""
                     ),
                     fieldGroup(
+                        "RAM THRESHOLD (%)",
+                        ui.field({
+                            key: "opencode-mission-control-settings-ram-threshold",
+                            editor: ramThresholdEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            placeholder: String(DEFAULT_RAM_THRESHOLD_PERCENT),
+                            invalid: ramThresholdErr !== "",
+                        }),
+                        ramThresholdErr !== ""
+                            ? ramThresholdErr
+                            : "Warn when host RAM used reaches this percentage of total. Default 90.",
+                        ramThresholdErr !== ""
+                    ),
+                    fieldGroup(
                         "QUEUED REQUESTS THRESHOLD",
                         ui.field({
                             key: "opencode-mission-control-settings-queue-threshold",
@@ -4519,6 +4617,7 @@ module.exports = plugin.defineWindow((ctx) => {
                             gpuTempThresholdErr !== "" ||
                             vramThresholdErr !== "" ||
                             kvThresholdErr !== "" ||
+                            ramThresholdErr !== "" ||
                             queueThresholdErr !== "",
                         onPress: view.Handler(() => {
                             saveSettings();

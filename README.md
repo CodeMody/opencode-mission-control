@@ -7,7 +7,7 @@ new-session (draft) screen and Home, and a compact status bar to active
 sessions. It reports the status of a generic OpenAI-compatible server, the
 active model and agent, workspace git state, and 7-day activity.
 
-> **This `basalt` branch** (Mission Control 1.24.0) adds Basalt-specific
+> **This `basalt` branch** (Mission Control 1.25.0) adds Basalt-specific
 > features on top of the 1.22.0 base: live perf telemetry, API-equivalent `$`
 > estimates, threshold warnings, an all-models dialog with load/unload, a
 > Basalt web benchmark, and a Stats dialog. See
@@ -24,7 +24,7 @@ and the plugin id are independent.
 |---|---|
 | Repository | `opencode-mission-control` |
 | Plugin id | `opencode-mission-control` (in `plugin.toml`) |
-| Version | 1.24.0 (GUI contract `1.22`) |
+| Version | 1.25.0 (GUI contract `1.22`) |
 | Capabilities | `network`, `process` (see [Capabilities](#capabilities)) |
 | Stores | `server` (connection settings), `tasks` (session-bar UI state), `bench` (benchmark run history), `perf` (persisted perf-history samples) |
 | Dependencies | none — the host provides `@opencode/plugin` and `@opencode/ui` |
@@ -90,7 +90,9 @@ The bar is a single row with two panels of equal height:
     re-renders.
 - **Server status (right).** The server status line (see [Server
   status](#server-status)) plus the settings and refresh buttons; clicking the
-  panel re-checks the server.
+  panel re-checks the server. It also shows a memory line with VRAM and host
+  RAM usage and fill percentages, rendered in warning colour once either is
+  within 10 points of its threshold.
 
 Session task data is cached and refreshed at most every 4 seconds.
 
@@ -128,9 +130,10 @@ single toast is shown per crossing (not repeated while the condition holds):
 | GPU temperature | ≥ 85 °C |
 | VRAM used | ≥ 95 % of total |
 | KV cache used | ≥ 90 % of capacity |
+| Host RAM used | ≥ 90 % of total |
 | Queued requests | ≥ 4 |
 
-All four thresholds are editable in the settings dialog (GPU 40–100 °C, VRAM/KV
+All five thresholds are editable in the settings dialog (GPU 40–100 °C, VRAM/KV/RAM
 1–100 %, queue 1–100) and take effect on the next probe.
 
 ### All models dialog
@@ -267,10 +270,10 @@ from OpenCode's settings under **Server connection → Configure…**.
 | **UPDATE INTERVAL (SECONDS)** | How often the server is re-probed on the new-session, Home, and session screens. Default `2` (range 1–60). |
 | **BACKGROUND UPDATE INTERVAL (SECONDS)** | Probe interval when no dashboard/session route is visible. Default `15` (range 5–300). |
 | **FEATURES** | On/off switches for the Basalt features (see [Feature toggles](#feature-toggles)). All on by default. |
-| **GPU / VRAM / KV / QUEUE THRESHOLDS** | Warning thresholds for the threshold warnings (see [Threshold warnings](#threshold-warnings)). Defaults 85 °C, 95 %, 90 %, 4. |
+| **GPU / VRAM / KV / RAM / QUEUE THRESHOLDS** | Warning thresholds for the threshold warnings (see [Threshold warnings](#threshold-warnings)). Defaults 85 °C, 95 %, 90 %, 90 %, 4. |
 
 Settings are persisted in the plugin's `server` store
-(`{ url, apiKey, envFile, envKey, pollIntervalSeconds, pollBackgroundIntervalSeconds, showApiEstimate, showPerfHistory, showWarnings, showModelsButton, showModelControls, showBench, offlineBackoff, gpuTempThresholdC, vramThresholdPercent, kvThresholdPercent, queueThreshold }`)
+(`{ url, apiKey, envFile, envKey, pollIntervalSeconds, pollBackgroundIntervalSeconds, showApiEstimate, showPerfHistory, showWarnings, showModelsButton, showModelControls, showBench, offlineBackoff, gpuTempThresholdC, vramThresholdPercent, kvThresholdPercent, ramThresholdPercent, queueThreshold }`)
 in OpenCode's local storage on your machine. Saving re-probes the server
 immediately.
 

@@ -410,7 +410,7 @@ async function main() {
     assert(availablePresentation.activity.includes("KV 1K/4K"));
     assert(availablePresentation.help.includes("up 1h 1m"), "uptime lives in the tooltip");
     assert(availablePresentation.hardware.includes("Test GPU"));
-    assert(availablePresentation.help.includes("RAM 12/32 GiB"), "RAM lives in the tooltip");
+    assert(availablePresentation.memory.includes("RAM 12/32 GiB"), "RAM is on the visible memory line, not only the tooltip");
     assert(availablePresentation.help.includes("engine engine-1"));
     assert(availablePresentation.help.includes("best 15 gen tok/s"));
     assert(availablePresentation.help.includes("last request"));
@@ -449,6 +449,21 @@ async function main() {
     const fallbackPresentation = test.healthPresentation(fallback, endpoint);
     assert(fallbackPresentation.hardware.includes("Fallback GPU"), "hardware line from /metrics fallback");
     assert(fallbackPresentation.help.includes("FP8"), "quant from /metrics engine fallback (tooltip)");
+
+    // Memory line: VRAM and RAM with fill percentages, flagged near a limit.
+    assert.strictEqual(availablePresentation.memory, "VRAM 2 GB/8 GB (25%) · RAM 12/32 GiB (38%)", "memory line reports VRAM and RAM");
+    assert(!availablePresentation.memoryNearLimit, "comfortable memory is not flagged");
+    const nearLimit = test.healthPresentation(
+        { ...available, gpu: { ...available.gpu, usedMib: 7373, totalMib: 8192 } },
+        endpoint
+    );
+    assert(nearLimit.memory.includes("VRAM 7.2 GB/8 GB (90%)"), "near-limit VRAM is reported with its percentage");
+    assert.strictEqual(nearLimit.memoryNearLimit, true, "VRAM within 10 points of its threshold is flagged");
+    const ramNear = test.healthPresentation(
+        { ...available, ram: { usedGib: 26, totalGib: 32 } },
+        endpoint
+    );
+    assert.strictEqual(ramNear.memoryNearLimit, true, "RAM within 10 points of its threshold is flagged");
 
     // Missing and failing optional endpoints leave the normal online result intact.
     harness.resetRequests();
@@ -1016,22 +1031,28 @@ async function main() {
     assert.strictEqual(test.readSettings().gpuTempThresholdC, 85);
     assert.strictEqual(test.readSettings().vramThresholdPercent, 95);
     assert.strictEqual(test.readSettings().kvThresholdPercent, 90);
+    assert.strictEqual(test.readSettings().ramThresholdPercent, 90);
     assert.strictEqual(test.readSettings().queueThreshold, 4);
-    test.serverStore.Set({ ...test.readSettings(), gpuTempThresholdC: 120, vramThresholdPercent: 0, kvThresholdPercent: 101, queueThreshold: 0 });
+    test.serverStore.Set({ ...test.readSettings(), gpuTempThresholdC: 120, vramThresholdPercent: 0, kvThresholdPercent: 101, ramThresholdPercent: 0, queueThreshold: 0 });
     assert.strictEqual(test.readSettings().gpuTempThresholdC, 100, "GPU threshold clamps to maximum");
     assert.strictEqual(test.readSettings().vramThresholdPercent, 1, "VRAM threshold clamps to minimum");
     assert.strictEqual(test.readSettings().kvThresholdPercent, 100, "KV threshold clamps to maximum");
+    assert.strictEqual(test.readSettings().ramThresholdPercent, 1, "RAM threshold clamps to minimum");
     assert.strictEqual(test.readSettings().queueThreshold, 1, "queue threshold clamps to minimum");
-    test.serverStore.Set({ ...test.readSettings(), gpuTempThresholdC: 85, vramThresholdPercent: 95, kvThresholdPercent: 90, queueThreshold: 4 });
+    test.serverStore.Set({ ...test.readSettings(), gpuTempThresholdC: 85, vramThresholdPercent: 95, kvThresholdPercent: 90, ramThresholdPercent: 90, queueThreshold: 4 });
     const warningHealth = {
         state: "online",
         gpu: { tempC: 86, usedMib: 9600, totalMib: 10000 },
         kvUsed: 9100,
         kvCapacity: 10000,
         concurrencyQueued: 4,
+        ram: { usedGib: 29, totalGib: 32 },
     };
     const warningIds = () => test.healthWarnings(warningHealth).map((w) => w.id);
-    assert.deepStrictEqual(warningIds(), ["gpu-temp", "vram", "kv", "queue"], "defaults warn on all four crossings");
+    assert.deepStrictEqual(warningIds(), ["gpu-temp", "vram", "kv", "queue", "ram"], "defaults warn on all five crossings");
+    test.serverStore.Set({ ...test.readSettings(), ramThresholdPercent: 95 });
+    assert(!warningIds().includes("ram"), "raising the RAM threshold silences it");
+    test.serverStore.Set({ ...test.readSettings(), ramThresholdPercent: 90 });
     test.serverStore.Set({ ...test.readSettings(), gpuTempThresholdC: 90 });
     assert(!warningIds().includes("gpu-temp"), "raising the GPU threshold silences it");
     test.serverStore.Set({ ...test.readSettings(), gpuTempThresholdC: 85, vramThresholdPercent: 97 });
