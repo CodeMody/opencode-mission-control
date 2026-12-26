@@ -2,7 +2,8 @@
 
 Everything Basalt-related built on top of Mission Control 1.22.0 (26 Dec 2026).
 The plugin files here are byte-identical to the versions installed and tested
-live on the author's machine (Mission Control 1.23.0, Basalt Server Control 1.1.0).
+live on the author's machine (Mission Control 1.23.0, Basalt Server Control
+1.2.0).
 
 ## Mission Control (`init.js`, `plugin.toml`) — v1.23.0
 
@@ -36,17 +37,27 @@ match. The telemetry test expectations were updated accordingly.
 
 ## Basalt Server Control (`basalt-server-control/`)
 
-Standalone plugin (v1.1.0) extracted from the author's local Mission Control:
+Standalone plugin (v1.2.0) extracted from the author's local Mission Control:
 a thin bar above the typing bar on draft and in sessions that starts the
 server via `D:\Basalt\launchers\start-basalt-all.cmd` while offline and stops
 it via `D:\Basalt\stop-basalt.cmd` while online. URL, API key, and both
-commands are editable at runtime in its settings dialog. Capabilities:
-`network`, `process`.
+commands are editable at runtime in its settings dialog. An optional **SSH
+target** (`user@host`, plus an optional identity file) makes the launch and
+stop commands run on a remote machine through `ssh` instead of locally — for
+a server you would otherwise start by logging into another PC. The ssh
+invocation uses `BatchMode` and `ConnectTimeout` so a detached launch can
+never hang on a prompt, the remote command travels as a single argument so
+the remote shell parses it, and ssh exit code 255 surfaces as a targeted
+error toast. Capabilities: `network`, `process`.
 
 ## Tests
 
 - `tests/mission-control-telemetry.test.cjs` — updated upstream test;
   passes against this branch's `init.js`:
   `node tests/mission-control-telemetry.test.cjs init.js`
+- `tests/basalt-server-control.test.cjs` — mocked validation suite for the
+  companion plugin (local + SSH spawn specs, SSH target validation, settings
+  round-trip, failure toasts):
+  `node tests/basalt-server-control.test.cjs basalt-server-control/init.js`
 - Additional harnesses used during development (render, features,
   load/bench, flicker, dashboard cache, stats) live outside this repo.

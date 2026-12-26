@@ -1,8 +1,8 @@
 id = "basalt-server-control"
 name = "Basalt Server Control"
-version = "1.1.0"
+version = "1.2.0"
 contract = "1.22"
-description = "Starts and stops an OpenAI-compatible server (Basalt by default) from a thin bar above the composer: Start while offline, Stop while online, with a settings dialog for URL, API key, launch and close commands"
+description = "Starts and stops an OpenAI-compatible server (Basalt by default) from a thin bar above the composer: Start while offline, Stop while online, locally or on a remote host through SSH, with a settings dialog for URL, API key, SSH target, and launch and stop commands"
 capabilities = ["network", "process"]
 
 [[stores]]

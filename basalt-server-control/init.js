@@ -3,9 +3,11 @@
 // Basalt Server Control: a standalone launcher for an OpenAI-compatible
 // server (Basalt by default). It polls the server health and, in active
 // sessions, draws a thin bar above the composer with a Start button while
-// the server is offline and a Stop button while it is up. Display-only
-// dashboards live in the separate OpenCode Mission Control plugin; this
-// plugin only starts and stops the server.
+// the server is offline and a Stop button while it is up. The launch and
+// stop commands run on this machine, or on a remote host through SSH when
+// an SSH target is configured. Display-only dashboards live in the separate
+// OpenCode Mission Control plugin; this plugin only starts and stops the
+// server.
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
@@ -24,6 +26,8 @@ const SERVER_DEADLINE_SECONDS = 4.5;
 const LAUNCH_WINDOW_MS = 90000;
 const STOP_WINDOW_MS = 30000;
 const LAUNCH_FAILURE_WINDOW_MS = 8000;
+const SSH_CONNECT_TIMEOUT_SECONDS = 10;
+const SSH_FAILURE_EXIT_CODE = 255;
 
 const DIALOG_ROOT = Object.freeze({ w: "full" });
 const DIALOG_DIVIDER = Object.freeze({ w: "full", h: 1, opacity: 0.5, fill: "border-strong" });
@@ -121,6 +125,25 @@ function serverUrlError(raw) {
     return "";
 }
 
+// The SSH target is passed to ssh as a single argument, so it must be a bare
+// user@host: no spaces, and no leading dash that ssh could read as one of
+// its own options.
+function sshTargetError(raw) {
+    const text = textOf(raw).trim();
+    if (text === "") return "";
+    if (/\s/.test(text)) return "The SSH target cannot contain spaces — use user@host";
+    if (text.charAt(0) === "-") return "The SSH target cannot start with a dash";
+    return "";
+}
+
+// Remote mode: when an SSH target is configured, the launch and stop
+// commands run on that host through ssh instead of on this machine.
+function remoteMode(settings) {
+    const target = textOf(settings.sshTarget).trim();
+    if (target === "") return null;
+    return { target: target, keyPath: textOf(settings.sshKeyPath).trim() };
+}
+
 module.exports = plugin.defineWindow((ctx) => {
     const App = ctx.GetService("App");
     const Dialog = ctx.GetService("Dialog");
@@ -135,11 +158,15 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const urlEditor = ctx.CreateEditor(DEFAULT_SERVER_URL);
     const apiKeyEditor = ctx.CreateEditor("");
+    const sshTargetEditor = ctx.CreateEditor("");
+    const sshKeyEditor = ctx.CreateEditor("");
     const launchEditor = ctx.CreateEditor(DEFAULT_LAUNCH_COMMAND);
     const closeEditor = ctx.CreateEditor(DEFAULT_STOP_COMMAND);
     const settingsStore = Store.Value(SETTINGS_STORE, {
         url: DEFAULT_SERVER_URL,
         apiKey: "",
+        sshTarget: "",
+        sshKeyPath: "",
         launch: DEFAULT_LAUNCH_COMMAND,
         stop: DEFAULT_STOP_COMMAND,
     });
@@ -168,15 +195,19 @@ module.exports = plugin.defineWindow((ctx) => {
         const obj = isRecord(raw) ? raw : {};
         const url = textOf(obj.url).trim() !== "" ? textOf(obj.url) : DEFAULT_SERVER_URL;
         const apiKey = typeof obj.apiKey === "string" ? obj.apiKey : "";
+        const sshTarget = typeof obj.sshTarget === "string" ? obj.sshTarget.trim() : "";
+        const sshKeyPath = typeof obj.sshKeyPath === "string" ? obj.sshKeyPath.trim() : "";
         const launch = typeof obj.launch === "string" ? obj.launch : DEFAULT_LAUNCH_COMMAND;
         const stop = typeof obj.stop === "string" ? obj.stop : DEFAULT_STOP_COMMAND;
-        return { url: url, apiKey: apiKey, launch: launch, stop: stop };
+        return { url: url, apiKey: apiKey, sshTarget: sshTarget, sshKeyPath: sshKeyPath, launch: launch, stop: stop };
     }
 
     function syncEditors() {
         const s = readSettings();
         if (urlEditor.Text() !== s.url) urlEditor.SetText(s.url);
         if (apiKeyEditor.Text() !== s.apiKey) apiKeyEditor.SetText(s.apiKey);
+        if (sshTargetEditor.Text() !== s.sshTarget) sshTargetEditor.SetText(s.sshTarget);
+        if (sshKeyEditor.Text() !== s.sshKeyPath) sshKeyEditor.SetText(s.sshKeyPath);
         if (launchEditor.Text() !== s.launch) launchEditor.SetText(s.launch);
         if (closeEditor.Text() !== s.stop) closeEditor.SetText(s.stop);
     }
@@ -194,15 +225,18 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function saveSettings() {
         const rawUrl = urlEditor.Text();
-        if (serverUrlError(rawUrl) !== "") { dialogChanged.Fire(); return false; }
+        if (serverUrlError(rawUrl) !== "" || sshTargetError(sshTargetEditor.Text()) !== "") { dialogChanged.Fire(); return false; }
         const next = {
             url: normalizeBaseUrl(rawUrl),
             apiKey: apiKeyEditor.Text().trim(),
+            sshTarget: sshTargetEditor.Text().trim(),
+            sshKeyPath: sshKeyEditor.Text().trim(),
             launch: launchEditor.Text().trim(),
             stop: closeEditor.Text().trim(),
         };
         const previous = readSettings();
         const same = previous.url === next.url && previous.apiKey === next.apiKey &&
+            previous.sshTarget === next.sshTarget && previous.sshKeyPath === next.sshKeyPath &&
             previous.launch === next.launch && previous.stop === next.stop;
         if (!same) {
             try { settingsStore.Set(next); } catch (err) { /* keep going; re-probe below */ }
@@ -326,9 +360,30 @@ module.exports = plugin.defineWindow((ctx) => {
         task.spawn(pollHealth, true);
     }
 
-    // Detached spawn spec for a command line. Batch files go through `start`
-    // so they get their own console window; other programs run directly.
-    function commandSpec(command) {
+    // Human-readable failure for a spawn that exited non-zero. SSH failures
+    // (exit 255) get a pointer at the usual causes: unreachable host, key
+    // auth, or an unaccepted host key.
+    function failureMessage(remote, exit, errText) {
+        if (errText !== "") return errText;
+        if (remote !== null && exit && typeof exit.code === "number" && exit.code === SSH_FAILURE_EXIT_CODE) {
+            return "SSH to " + remote.target + " failed (code 255). Check the target and identity file, that the host is reachable, and that you accepted its host key with a manual ssh.";
+        }
+        return "Exited with code " + String(exit && typeof exit.code === "number" ? exit.code : "");
+    }
+
+    // Detached spawn spec for a command line. In remote mode the command is
+    // wrapped in ssh and travels as a single argument so the remote shell
+    // parses it; BatchMode keeps ssh from hanging on a prompt (a detached
+    // process has no terminal) and ConnectTimeout bounds an unreachable
+    // host. Locally, batch files go through `start` so they get their own
+    // console window and other programs run directly.
+    function commandSpec(command, remote) {
+        if (remote !== null) {
+            const args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=" + SSH_CONNECT_TIMEOUT_SECONDS];
+            if (remote.keyPath !== "") args.push("-i", remote.keyPath);
+            args.push(remote.target, command);
+            return { spec: { program: "ssh", args: args, detached: true }, label: "ssh " + remote.target };
+        }
         const tokens = splitCommand(command);
         if (tokens.length === 0) return null;
         const program = tokens[0];
@@ -337,21 +392,21 @@ module.exports = plugin.defineWindow((ctx) => {
         const spec = isBatch
             ? { program: "cmd.exe", args: ["/d", "/s", "/c", "start", "", program].concat(rest), detached: true }
             : { program: program, args: rest, detached: true };
-        return { spec: spec, program: program, tokens: tokens };
+        return { spec: spec, label: basename(program) || program };
     }
 
     function launchServer() {
         const s = readSettings();
         const command = s.launch.trim();
         if (command === "") { requestHealth(); return; }
-        const built = commandSpec(command);
+        const remote = remoteMode(s);
+        const built = commandSpec(command, remote);
         if (!built) {
             Toast.Error("Could not start server", "The launch command is empty");
             requestHealth();
             return;
         }
         const spec = built.spec;
-        const program = built.program;
         const startedAt = System.Now();
         let handle = null;
         try {
@@ -374,11 +429,11 @@ module.exports = plugin.defineWindow((ctx) => {
                 const badCode = typeof exit.code === "number" && exit.code !== 0;
                 if (errText === "" && !badCode) return;
                 launchUntil = 0;
-                Toast.Error("Could not start server", errText !== "" ? errText : "Exited with code " + String(exit.code));
+                Toast.Error("Could not start server", failureMessage(remote, exit, errText));
                 setHealth({ state: "offline" });
             });
         }
-        Toast.Info("Starting server", basename(program) || command);
+        Toast.Info("Starting server", built.label);
         requestHealth();
     }
 
@@ -390,14 +445,14 @@ module.exports = plugin.defineWindow((ctx) => {
             requestHealth();
             return;
         }
-        const built = commandSpec(command);
+        const remote = remoteMode(s);
+        const built = commandSpec(command, remote);
         if (!built) {
             Toast.Error("Could not stop server", "The close command is empty");
             requestHealth();
             return;
         }
         const spec = built.spec;
-        const program = built.program;
         const startedAt = System.Now();
         let handle = null;
         try {
@@ -420,11 +475,11 @@ module.exports = plugin.defineWindow((ctx) => {
                 const badCode = typeof exit.code === "number" && exit.code !== 0;
                 if (errText === "" && !badCode) return;
                 stopUntil = 0;
-                Toast.Error("Could not stop server", errText !== "" ? errText : "Exited with code " + String(exit.code));
+                Toast.Error("Could not stop server", failureMessage(remote, exit, errText));
                 setHealth({ state: "online" });
             });
         }
-        Toast.Info("Stopping server", basename(program) || command);
+        Toast.Info("Stopping server", built.label);
         requestHealth();
     }
 
@@ -437,7 +492,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 key: "basalt-server-control-settings",
                 icon: "settings-gear",
                 label: "Basalt Server Control settings",
-                help: "Change server URL, API key, launch and close commands",
+                help: "Change server URL, API key, SSH target, and the launch and stop commands",
                 variant: "ghost",
                 size: "small",
                 onPress: view.Handler(() => { openSettingsDialog(); }),
@@ -482,11 +537,12 @@ module.exports = plugin.defineWindow((ctx) => {
             dotColor = "status-success";
             label = "Server online — " + host;
             if (s.stop.trim() !== "") {
+                const remote = remoteMode(s);
                 actions.unshift(ui.iconButton({
                     key: "basalt-server-control-stop",
                     icon: "stop",
                     label: "Stop server",
-                    help: "Stop the server with " + s.stop,
+                    help: remote !== null ? "Stop the server on " + remote.target + " through SSH" : "Stop the server with " + s.stop,
                     variant: "ghost",
                     size: "small",
                     onPress: view.Handler(() => { stopServer(); }),
@@ -530,20 +586,25 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function renderSettingsDialog(view) {
         const version = [
-            "bsc-settings-v1",
+            "bsc-settings-v2",
             String(settingsStore.Version()),
             String(dialogChanged.Version()),
             String(urlEditor.Version()),
             String(apiKeyEditor.Version()),
+            String(sshTargetEditor.Version()),
+            String(sshKeyEditor.Version()),
             String(launchEditor.Version()),
             String(closeEditor.Version()),
         ].join("|");
         return view.Memo("basalt-server-control-settings", version, () => {
             const err = serverUrlError(urlEditor.Text());
+            const targetErr = sshTargetError(sshTargetEditor.Text());
+            const remoteActive = sshTargetEditor.Text().trim() !== "";
+            const remoteLabel = sshTargetEditor.Text().trim();
             return ui.col(DIALOG_ROOT, [
                 ui.dialogHeader({
                     title: "Basalt Server Control",
-                    description: "Server URL, optional API key, and the commands that start and stop it",
+                    description: "Server URL, optional API key, optional SSH target, and the commands that start and stop it",
                 }),
                 ui.box(DIALOG_DIVIDER),
                 ui.col(DIALOG_BODY, [
@@ -578,6 +639,38 @@ module.exports = plugin.defineWindow((ctx) => {
                         "Optional bearer token sent to /models. Stored locally in OpenCode's plugin store."
                     ),
                     fieldGroup(
+                        "SSH TARGET",
+                        ui.field({
+                            key: "basalt-server-control-settings-ssh-target",
+                            editor: sshTargetEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            icon: "globe",
+                            placeholder: "user@hostname",
+                            invalid: targetErr !== "",
+                        }),
+                        targetErr !== "" ? targetErr : (remoteActive
+                            ? "The launch and stop commands below run on this host through SSH instead of locally. Key-based auth only (ssh-agent or an identity file); run ssh manually once to accept a new host's key."
+                            : "Optional. Set user@host to run the launch and stop commands on a remote machine through SSH — for a server you would otherwise start by logging into another PC."),
+                        targetErr !== ""
+                    ),
+                    fieldGroup(
+                        "SSH IDENTITY FILE",
+                        ui.field({
+                            key: "basalt-server-control-settings-ssh-key",
+                            editor: sshKeyEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            icon: "lock",
+                            placeholder: "~/.ssh/id_ed25519",
+                        }),
+                        "Optional path to an SSH private key, used only when an SSH target is set. Leave empty to use your ssh-agent and default keys."
+                    ),
+                    fieldGroup(
                         "LAUNCH COMMAND",
                         ui.field({
                             key: "basalt-server-control-settings-launch",
@@ -587,9 +680,11 @@ module.exports = plugin.defineWindow((ctx) => {
                             dir: "ltr",
                             mono: true,
                             icon: "terminal",
-                            placeholder: "C:\\path\\to\\start-server.cmd",
+                            placeholder: remoteActive ? "start-basalt-all" : "C:\\path\\to\\start-server.cmd",
                         }),
-                        "Runs when you click Start server while it is offline. .cmd and .bat files open in their own window."
+                        remoteActive
+                            ? "Runs on " + remoteLabel + " through SSH when you click Start server. It should start the server and return (service or backgrounded) so the SSH session does not stay open."
+                            : "Runs when you click Start server while it is offline. .cmd and .bat files open in their own window."
                     ),
                     fieldGroup(
                         "CLOSE COMMAND",
@@ -601,9 +696,11 @@ module.exports = plugin.defineWindow((ctx) => {
                             dir: "ltr",
                             mono: true,
                             icon: "stop",
-                            placeholder: "C:\\path\\to\\stop-server.cmd",
+                            placeholder: remoteActive ? "stop-basalt" : "C:\\path\\to\\stop-server.cmd",
                         }),
-                        "Runs from the stop button while the server is up. .cmd and .bat files open in their own window. Leave empty to disable stopping."
+                        remoteActive
+                            ? "Runs on " + remoteLabel + " through SSH from the stop button while the server is up. Leave empty to disable stopping."
+                            : "Runs from the stop button while the server is up. .cmd and .bat files open in their own window. Leave empty to disable stopping."
                     ),
                 ]),
                 ui.row(DIALOG_FOOTER, [
@@ -618,7 +715,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         key: "basalt-server-control-settings-save",
                         text: "Save",
                         variant: "contrast",
-                        disabled: err !== "",
+                        disabled: err !== "" || targetErr !== "",
                         onPress: view.Handler(() => { saveSettings(); }),
                     }),
                 ]),
@@ -643,8 +740,8 @@ module.exports = plugin.defineWindow((ctx) => {
     ctx.AddSetting({
         id: "basalt-server-control",
         title: "Basalt server control",
-        description: "Server URL, optional API key, and the commands that start and stop the server when it is offline or up",
-        keywords: "basalt server launch stop start close url api key",
+        description: "Server URL, optional API key, optional SSH target, and the commands that start and stop the server locally or on a remote host when it is offline or up",
+        keywords: "basalt server launch stop start close url api key ssh remote",
         render: (view) =>
             ui.button({
                 key: "basalt-server-control-configure",

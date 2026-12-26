@@ -194,16 +194,21 @@ toasts.
 
 ## Basalt Server Control (companion plugin)
 
-`basalt-server-control/` is a separate, standalone plugin (v1.1.0) for
+`basalt-server-control/` is a separate, standalone plugin (v1.2.0) for
 starting and stopping the server. It draws a thin bar above the composer on
 the draft route and in sessions: **Start** while the server is offline,
 **Stop** while it is online (with Starting/Stopping states). Its settings
 dialog makes the server URL, API key, launch command (default
 `D:\Basalt\launchers\start-basalt-all.cmd`), and close command (default
-`D:\Basalt\stop-basalt.cmd`) editable at runtime. It declares the `network`
-and `process` capabilities and its own `settings` store. Install it by
-copying the folder into `~/.config/opencode/plugins/` like any other plugin;
-it is independent of Mission Control and can be used on its own.
+`D:\Basalt\stop-basalt.cmd`) editable at runtime. An optional **SSH target**
+(`user@host`, plus an optional identity file) makes those commands run on a
+remote machine through `ssh` — for a server you would otherwise start by
+logging into another PC — using key-based auth with `BatchMode` and
+`ConnectTimeout` so a detached launch can never hang on a prompt. It declares
+the `network` and `process` capabilities and its own `settings` store.
+Install it by copying the folder into `~/.config/opencode/plugins/` like any
+other plugin; it is independent of Mission Control and can be used on its
+own.
 
 ## Installation
 
@@ -408,7 +413,7 @@ opencode-mission-control/
 ├── README.md      # this file
 ├── BASALT.md      # what this basalt branch adds over 1.22.0
 ├── LICENSE        # MITNC-1.1 license text (MIT + No Capture)
-├── basalt-server-control/   # companion start/stop plugin (v1.1.0)
+├── basalt-server-control/   # companion start/stop plugin (v1.2.0)
 │   ├── init.js
 │   └── plugin.toml
 ├── docs/
