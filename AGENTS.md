@@ -60,7 +60,21 @@ Full threat model: `docs/SECURITY.md`. These review fixes must survive any edit:
   enriched commit.
 - Never replace an online panel with the telemetry-less baseline during steady
   polls (`if (!isOnlineHealth()) setHealth(baseline)`).
-- The session bar is two `view.Memo` subtrees: the **Tasks box** (keyed by
+- The session bar defaults to a minimal single-line memo
+  (`opencode-mission-control-minimal-bar`); the two-box layout renders only
+  while `barExpanded`. `expandBar`/`collapseBar`/`toggleBar` own that state —
+  no other code path may set it. `expandBar` forces the tasks-store
+  checklist open so the checklist is visible, and when `health.state ===
+  "invalid"` a minimal-bar click opens the settings dialog instead of
+  expanding.
+- The 5-second auto-collapse uses `task.delay(BAR_COLLAPSE_SECONDS, ...)`
+  (the plugin's `task.delay` timer pattern): cancel the pending handle on
+  every re-toggle and in the `ctx.Disposing` cleanup; each expand restarts
+  the countdown, and clicking the expanded bar collapses immediately.
+- The minimal bar's memo key (`minimalBarVersion`) covers exactly the fields
+  the minimal line renders — dot/label/sub/quiet/help/task summary — and
+  excludes activity/perf/history/warnings; those must never rebuild it.
+- The expanded bar is two `view.Memo` subtrees: the **Tasks box** (keyed by
   task-content signatures, tasks-store version, locale, theme, and
   session/child versions — never health) and the **status panel** (keyed by
   server-store version, locale, theme, session id, and exactly the fields it

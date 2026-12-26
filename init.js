@@ -424,6 +424,46 @@ module.exports = plugin.defineWindow((ctx) => {
     let activeWarningIds = new Set();
     let featureDraft = null;
 
+    // Minimal session bar state: the bar starts collapsed to one compact
+    // row. Clicking it expands the full two-box layout and starts a
+    // countdown that collapses it again; clicking while expanded collapses
+    // at once. Only expandBar/collapseBar/toggleBar may mutate barExpanded.
+    const BAR_COLLAPSE_SECONDS = 5;
+    let barExpanded = false;
+    let barCollapseTimer = null;
+
+    function cancelBarCollapseTimer() {
+        if (barCollapseTimer) {
+            barCollapseTimer.cancel();
+            barCollapseTimer = null;
+        }
+    }
+    function collapseBar() {
+        cancelBarCollapseTimer();
+        if (!barExpanded) return;
+        barExpanded = false;
+        changed.Fire();
+    }
+    function expandBar() {
+        cancelBarCollapseTimer();
+        barExpanded = true;
+        // Expanding always shows the full task checklist (the tasks-box header
+        // toggle still works inside the expanded bar).
+        const current = isRecord(tasksStore.Get()) ? tasksStore.Get() : {};
+        if (current.expanded !== true) {
+            tasksStore.Set({ expanded: true, selected: typeof current.selected === "string" ? current.selected : "" });
+        }
+        barCollapseTimer = task.delay(BAR_COLLAPSE_SECONDS, () => {
+            barCollapseTimer = null;
+            collapseBar();
+        });
+        changed.Fire();
+    }
+    function toggleBar() {
+        if (barExpanded) collapseBar();
+        else expandBar();
+    }
+
     function fmtNumber(value, format) {
         const n = finite(value);
         if (n === null) return "";
@@ -1507,6 +1547,10 @@ module.exports = plugin.defineWindow((ctx) => {
         if (pickerTimer) {
             pickerTimer.cancel();
             pickerTimer = null;
+        }
+        if (barCollapseTimer) {
+            barCollapseTimer.cancel();
+            barCollapseTimer = null;
         }
         clearHealthDeadline();
     });
@@ -2766,7 +2810,9 @@ module.exports = plugin.defineWindow((ctx) => {
     // box on every poll, because uptimeSeconds, live tok/s and GPU jitter
     // change health.key even when nothing the user reads has moved — that
     // rebuild is what made the session tab flicker and reset.
-    function tasksBoxVersion(props, sessionId) {
+    // Task-content signature parts shared by the version keys: the cached
+    // todo signatures plus the child-session versions linked to sessionId.
+    function taskContentParts(sessionId) {
         const todoParts = [];
         try {
             sessionTodosCache.forEach((entry, sid) => {
@@ -2784,6 +2830,11 @@ module.exports = plugin.defineWindow((ctx) => {
                 }
             }
         } catch (err) { /* session list unavailable */ }
+        return { todoSig: todoParts.join(";"), childSig: childParts.join(";") };
+    }
+
+    function tasksBoxVersion(props, sessionId) {
+        const content = taskContentParts(sessionId);
         return [
             "mc-tasks-v1",
             String(tasksStore.Version()),
@@ -2791,8 +2842,9 @@ module.exports = plugin.defineWindow((ctx) => {
             themeId(),
             textOf(props && props.sessionId),
             sessionId,
-            todoParts.join(";"),
-            childParts.join(";"),
+            content.todoSig,
+            content.childSig,
+            barExpanded ? "expanded" : "collapsed",
         ].join("|");
     }
 
@@ -2822,6 +2874,36 @@ module.exports = plugin.defineWindow((ctx) => {
             h.dot || "",
             h.quiet ? "quiet" : "loud",
             h.help || "",
+            barExpanded ? "expanded" : "collapsed",
+        ].join("|");
+    }
+
+    // Exactly the fields the minimal bar renders: dot/label/sub/quiet/help
+    // plus the task-summary content. The activity/perf/history/warnings
+    // lines are not rendered while collapsed, so health data that only moves
+    // those must not rebuild the memo.
+    function minimalBarVersion(props, sessionId) {
+        let h = { label: "", sub: "", dot: "", quiet: false, help: "" };
+        try {
+            const settings = readSettings();
+            const endpoint = parseServerUrl(settings.url);
+            h = healthPresentation(health, endpoint);
+        } catch (err) { /* fall back to an empty presentation */ }
+        const content = taskContentParts(sessionId);
+        return [
+            "mc-minimal-v1",
+            String(serverStore.Version()),
+            localeId(),
+            themeId(),
+            textOf(props && props.sessionId),
+            sessionId,
+            h.dot || "",
+            h.label || "",
+            h.sub || "",
+            h.quiet ? "quiet" : "loud",
+            h.help || "",
+            content.todoSig,
+            content.childSig,
         ].join("|");
     }
 
@@ -2856,10 +2938,114 @@ module.exports = plugin.defineWindow((ctx) => {
             } catch (err) { /* no routed session */ }
         }
         kickTaskRefresh(sessionId);
+        // Collapsed by default: one compact row. Clicking it expands the
+        // full two-box layout (auto-collapsing after BAR_COLLAPSE_SECONDS).
+        if (!barExpanded) {
+            return view.Memo("opencode-mission-control-minimal-bar", minimalBarVersion(props, sessionId), () => buildMinimalBar(view, props, sessionId));
+        }
         return ui.row({ w: "full", gap: 8, align: "stretch" }, [
             view.Memo("opencode-mission-control-tasks-box", tasksBoxVersion(props, sessionId), () => buildTasksBox(view, props, sessionId)),
             view.Memo("opencode-mission-control-status-panel", statusPanelVersion(props, sessionId), () => buildStatusPanel(view, props, sessionId)),
         ]);
+    }
+
+    // Shared task-summary source for the tasks box and the minimal bar: the
+    // session's todos (falling back to planned), its running subagents, and
+    // the completed-task count.
+    function collectSessionTasks(sessionId) {
+        const sessionData = sessionTodos(sessionId);
+        const todos = sessionData.todos.length > 0 ? sessionData.todos : (sessionData.planned || []);
+        // Running subagents: prefer the session list (parentId link, the
+        // reliable source), fall back to running task calls in the messages.
+        const liveSubagents = [];
+        try {
+            const all = typeof Sessions.List === "function" ? Sessions.List() : [];
+            if (sessionId !== "" && Array.isArray(all)) {
+                for (const child of all) {
+                    if (child && child.parentId === sessionId && (child.busy === true || child.status === "busy")) {
+                        const type = textOf(child.agent) || "subagent";
+                        const description = snippetText(textOf(child.title), 48);
+                        if (!liveSubagents.some((s) => s.sessionId === child.id)) {
+                            liveSubagents.push({
+                                type, description, sessionId: child.id, usage: child.usage, cost: child.cost,
+                                model: [textOf(child.providerId), textOf(child.modelId)].filter(Boolean).join("/"),
+                                variant: textOf(child.variant),
+                            });
+                        }
+                    }
+                }
+            }
+        } catch (err) { /* session list unavailable */ }
+        const subagents = liveSubagents.length > 0 ? liveSubagents : sessionData.subagents;
+        const taskDone = todos.filter((t) => t.status === "completed").length;
+        return { todos, subagents, taskDone };
+    }
+
+    // The collapsed session bar: one compact row with the status dot, label,
+    // sub line, task summary and the settings/refresh actions. Clicking it
+    // expands the full two-box layout — or opens settings when the server
+    // config is invalid, mirroring the status panel's onPress.
+    function buildMinimalBar(view, props, sessionId) {
+        const settings = readSettings();
+        const endpoint = parseServerUrl(settings.url);
+        const h = healthPresentation(health, endpoint);
+        const { todos, subagents, taskDone } = collectSessionTasks(sessionId);
+        const summaryParts = [];
+        if (todos.length > 0) summaryParts.push(taskDone + "/" + todos.length + " tasks");
+        if (subagents.length > 0) summaryParts.push(subagents.length + " subagent" + (subagents.length === 1 ? "" : "s") + " running");
+        const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "No tasks yet";
+        // Minimal and expanded never render simultaneously, so the dot/label/
+        // sub/settings/refresh keys are shared with the status panel on
+        // purpose: node identity stays stable across the toggle.
+        const rowChildren = [
+            ui.box(merge(DOT_STYLE, { fill: h.dot, key: "opencode-mission-control-status-dot" })),
+            ui.text(h.label, h.quiet ? SESSION_QUIET_STYLE : SESSION_MAIN_STYLE, { key: "opencode-mission-control-status-label" }),
+            ui.text(h.sub, merge(SUB_STYLE, { shrink: true, key: "opencode-mission-control-status-sub" })),
+            ui.text(summaryText, merge(SUB_STYLE, { color: "text-weaker", truncate: true, key: "opencode-mission-control-tasks-summary" })),
+            ui.spacer({ key: "opencode-mission-control-minimal-spacer" }),
+            ui.iconButton({
+                key: "opencode-mission-control-settings",
+                icon: "settings-gear",
+                label: "Mission Control settings",
+                help: "Change server URL, API key, env file, or update interval",
+                variant: "ghost",
+                size: "small",
+                onPress: view.Handler(() => {
+                    openSettingsDialog();
+                }),
+            }),
+            ui.iconButton({
+                key: "opencode-mission-control-refresh",
+                icon: "refresh",
+                label: "Refresh Mission Control",
+                help: "Refresh server status, workspace state and activity",
+                variant: "ghost",
+                size: "small",
+                onPress: view.Handler(() => {
+                    refreshAll();
+                }),
+            }),
+        ];
+        return ui.col(
+            {
+                key: "opencode-mission-control-minimal",
+                gap: 4,
+                pad: 4,
+                fill: "surface-1",
+                border: "border-weak",
+                radius: 10,
+                hover: "surface-2",
+                press: "surface-3",
+                cursor: "pointer",
+                role: "button",
+                help: h.help,
+                onPress: view.Handler(() => {
+                    if (health.state === "invalid") openSettingsDialog();
+                    else toggleBar();
+                }),
+            },
+            [ui.row({ w: "full", align: "center", gap: 8, key: "opencode-mission-control-minimal-row" }, rowChildren)]
+        );
     }
 
     function buildStatusPanel(view, props, sessionId) {
@@ -2963,31 +3149,7 @@ module.exports = plugin.defineWindow((ctx) => {
         // Left column: the main session's task checklist (✓ done, ● current,
         // ○ pending) plus its running subagents, capped so the bar stays
         // compact.
-        const sessionData = sessionTodos(sessionId);
-        const todos = sessionData.todos.length > 0 ? sessionData.todos : (sessionData.planned || []);
-        // Running subagents: prefer the session list (parentId link, the
-        // reliable source), fall back to running task calls in the messages.
-        const liveSubagents = [];
-        try {
-            const all = typeof Sessions.List === "function" ? Sessions.List() : [];
-            if (sessionId !== "" && Array.isArray(all)) {
-                for (const child of all) {
-                    if (child && child.parentId === sessionId && (child.busy === true || child.status === "busy")) {
-                        const type = textOf(child.agent) || "subagent";
-                        const description = snippetText(textOf(child.title), 48);
-                        if (!liveSubagents.some((s) => s.sessionId === child.id)) {
-                            liveSubagents.push({
-                                type, description, sessionId: child.id, usage: child.usage, cost: child.cost,
-                                model: [textOf(child.providerId), textOf(child.modelId)].filter(Boolean).join("/"),
-                                variant: textOf(child.variant),
-                            });
-                        }
-                    }
-                }
-            }
-        } catch (err) { /* session list unavailable */ }
-        const subagents = liveSubagents.length > 0 ? liveSubagents : sessionData.subagents;
-        const taskDone = todos.filter((t) => t.status === "completed").length;
+        const { todos, subagents, taskDone } = collectSessionTasks(sessionId);
         // Image-2 style checklist rows: filled circle check for done,
         // filled dot for current, empty ring for pending.
         function checklistRow(status, text, key) {

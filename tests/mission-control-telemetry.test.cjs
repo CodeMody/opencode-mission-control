@@ -78,12 +78,20 @@ function loadPlugin() {
         effectivePollSeconds,
         getOfflineStreak: () => offlineStreak,
         setOfflineStreak: (value) => { offlineStreak = value; },
+        // Session-bar state hooks: the minimal/expanded toggle and the
+        // auto-collapse countdown.
+        expandBar,
+        collapseBar,
+        toggleBar,
+        getBarExpanded: () => barExpanded,
+        BAR_COLLAPSE_SECONDS,
     };
 ` + source.slice(closing);
 
     const requests = [];
     const reads = [];
     const processCalls = [];
+    const dialogOpens = [];
     const slots = [];
     const stores = new Map();
     let httpResponder = async () => response({ error: "not configured" }, 404);
@@ -101,7 +109,7 @@ function loadPlugin() {
             Agent: () => "",
             Directory: () => "/workspace",
         },
-        Dialog: { Open() {}, Close() {}, IsOpen() { return false; } },
+        Dialog: { Open(id) { dialogOpens.push(id); }, Close() {}, IsOpen() { return false; } },
         Http: {
             async FetchAsync(request) {
                 requests.push(request);
@@ -143,6 +151,9 @@ function loadPlugin() {
             },
         },
     };
+    // Keep the Disposing signal reachable: the toggle section fires it to
+    // verify the cleanup cancels every armed timer.
+    const disposing = signal();
     const ctx = {
         GetService(name) { return services[name]; },
         CreateSignal: signal,
@@ -150,13 +161,18 @@ function loadPlugin() {
         AddSlot(slot) { slots.push(slot); },
         AddDialog() {},
         AddSetting() {},
-        Disposing: signal(),
+        Disposing: disposing,
     };
     // task.spawn is a no-op by default so setup-time polling never races the
     // assertions. Tests that need the spawned async work (the session-task
     // fetch) opt in with setSpawnRuns(true) and await flushSpawns().
+    // task.delay records every armed timer — { seconds, fn, cancelled } — so
+    // the session-bar auto-collapse countdown can be inspected and fired.
+    // Setup-time polling also arms delays; assertions filter by
+    // seconds === BAR_COLLAPSE_SECONDS.
     let spawnRuns = false;
     const spawned = [];
+    const delays = [];
     const task = {
         spawn(fn, ...args) {
             if (spawnRuns) {
@@ -166,7 +182,11 @@ function loadPlugin() {
             }
             return { cancel() {} };
         },
-        delay() { return { cancel() {} }; },
+        delay(seconds, fn) {
+            const entry = { seconds, fn, cancelled: false };
+            delays.push(entry);
+            return { cancel() { entry.cancelled = true; } };
+        },
     };
     const moduleUnderTest = { exports: {} };
     const plugin = { defineWindow: (setup) => ({ setup }) };
@@ -197,9 +217,12 @@ function loadPlugin() {
         requests,
         reads,
         processCalls,
+        dialogOpens,
         slots,
         services,
         uiCalls,
+        delays,
+        disposing,
         setHttp(responder) { httpResponder = responder; },
         setWorkspace(responder) { workspaceResponder = responder; },
         setProcess(responder) { processResponder = responder; },
@@ -674,7 +697,9 @@ async function main() {
 
     // The bar memoizes on everything it renders. Redraws that change none of
     // its inputs must reuse the cached subtree (no rebuild, no flicker);
-    // real telemetry changes must still rebuild.
+    // real telemetry changes must still rebuild. The two-box layout only
+    // exists while expanded, so the block runs in the expanded state.
+    test.expandBar();
     let barBuilds = 0;
     const memoCache = new Map();
     const memoView = {
@@ -704,6 +729,20 @@ async function main() {
     assert.strictEqual(barBuilds, 3, "changed telemetry must rebuild only the status panel, not the Tasks box");
     composerSlot.render(memoView, barProps);
     assert.strictEqual(barBuilds, 3, "identical redraws after a rebuild must reuse the subtrees");
+    test.collapseBar();
+
+    // Collapsed, the bar is one minimal memo keyed on exactly the fields the
+    // compact row renders. Health data that only moves the activity/perf
+    // lines — which the collapsed bar does not render — must not rebuild it;
+    // a change to a rendered field must.
+    composerSlot.render(memoView, barProps);
+    const minimalBuilds = barBuilds;
+    test.setHealth({ state: "online", concurrencyRunning: 1, liveTokS: 10, healthModel: "model-a" });
+    composerSlot.render(memoView, barProps);
+    assert.strictEqual(barBuilds, minimalBuilds, "activity/perf-only health changes must not rebuild the minimal bar");
+    test.setHealth({ state: "offline" });
+    composerSlot.render(memoView, barProps);
+    assert.strictEqual(barBuilds, minimalBuilds + 1, "rendered-field health changes must rebuild the minimal bar");
 
     // The session-task fetch must only fire the global changed signal when
     // the parsed content actually changed. An identical refetch (every 4s per
@@ -748,6 +787,11 @@ async function main() {
 
     // Every session-bar node that can shift position carries a stable key, so
     // the host updates in place instead of recreating nodes across redraws.
+    // The two-box layout renders in the expanded state. tasks-summary is not
+    // in the expanded list: the mock records every ui call — including nodes
+    // the builder discards — so the summary shows up regardless of the
+    // checklist state; it is asserted as a minimal-bar key below.
+    test.expandBar();
     harness.uiCalls.length = 0;
     test.setHealth({ state: "online", liveState: "generating", liveGenerated: 1000, liveTokS: 123.5 });
     composerSlot.render(memoView, barProps);
@@ -761,7 +805,6 @@ async function main() {
         "opencode-mission-control-tasks",
         "opencode-mission-control-session",
         "opencode-mission-control-tasks-header",
-        "opencode-mission-control-tasks-summary",
         "opencode-mission-control-status-dot",
         "opencode-mission-control-status-label",
         "opencode-mission-control-status-sub",
@@ -773,6 +816,49 @@ async function main() {
         assert(barKeys.includes(expected), "session bar node missing stable key: " + expected);
     }
     assert.strictEqual(new Set(barKeys).size, barKeys.length, "session bar keys must be unique");
+    // expandBar() forces the tasks checklist open: the header chevron points
+    // down. The mock records every ui call — including nodes the builder
+    // discards — so key presence/absence cannot show which branch rendered;
+    // the chevron icon name can.
+    const chevron = harness.uiCalls.find(
+        (call) => call.fn === "icon" && call.args[1] && call.args[1].key === "opencode-mission-control-tasks-header-chevron"
+    );
+    assert(chevron, "tasks header chevron missing");
+    assert.strictEqual(chevron.args[0], "chevron-down", "expanding must force the task checklist open");
+
+    // The collapsed state renders one compact row: the shared status keys,
+    // the task summary, the spacer and the action buttons — no tasks box, no
+    // activity/perf/history/warnings lines.
+    test.collapseBar();
+    harness.uiCalls.length = 0;
+    composerSlot.render(memoView, barProps);
+    const minimalKeys = [];
+    for (const call of harness.uiCalls) {
+        for (const arg of call.args) {
+            if (arg && typeof arg === "object" && !Array.isArray(arg) && typeof arg.key === "string") minimalKeys.push(arg.key);
+        }
+    }
+    for (const expected of [
+        "opencode-mission-control-minimal",
+        "opencode-mission-control-minimal-row",
+        "opencode-mission-control-status-dot",
+        "opencode-mission-control-status-label",
+        "opencode-mission-control-status-sub",
+        "opencode-mission-control-tasks-summary",
+        "opencode-mission-control-minimal-spacer",
+        "opencode-mission-control-settings",
+        "opencode-mission-control-refresh",
+    ]) {
+        assert(minimalKeys.includes(expected), "minimal bar node missing stable key: " + expected);
+    }
+    assert.strictEqual(new Set(minimalKeys).size, minimalKeys.length, "minimal bar keys must be unique");
+    for (const absent of [
+        "opencode-mission-control-tasks-header",
+        "opencode-mission-control-status-activity",
+        "opencode-mission-control-status-perf",
+    ]) {
+        assert(!minimalKeys.includes(absent), "minimal bar must not render: " + absent);
+    }
 
     // ---- Poll-cycle render sequencing: no telemetry-less flash ------------
     //
@@ -783,6 +869,10 @@ async function main() {
     // telemetry-less intermediate state when the previous presentation was
     // already online: that transient frame shrinks the pill and drops the
     // activity line — the flicker users reported.
+    //
+    // The activity/perf lines live in the status panel, which only renders
+    // in the expanded state, so the sequencing runs expanded.
+    test.expandBar();
 
     const pollModels = response({ data: [
         { id: "model-a", status: { value: "loaded" }, context_length: 4096 },
@@ -897,6 +987,136 @@ async function main() {
         pollPhase = "";
         test.changed.Disconnect(pollCapture);
     }
+    test.collapseBar();
+
+    // ---- Session-bar toggle behavior ---------------------------------------
+    //
+    // Fresh harness: the sections above left health offline, extra changed
+    // listeners and a dirty delay history behind, and this section drives
+    // the Disposing signal at the end.
+    const toggleHarness = loadPlugin();
+    const toggleTest = toggleHarness.test;
+    const toggleSlot = toggleHarness.slots.find((slot) => slot.id === "opencode-mission-control-composer");
+    assert(toggleSlot, "composer slot missing");
+    const toggleProps = { draft: false, sessionId: "session-1" };
+    const toggleView = { Handler: (callback) => callback, Memo: (key, version, build) => build() };
+    const collapseDelays = () => toggleHarness.delays.filter((entry) => entry.seconds === toggleTest.BAR_COLLAPSE_SECONDS);
+    const renderedKeys = () => {
+        const keys = [];
+        for (const call of toggleHarness.uiCalls) {
+            for (const arg of call.args) {
+                if (arg && typeof arg === "object" && !Array.isArray(arg) && typeof arg.key === "string") keys.push(arg.key);
+            }
+        }
+        return keys;
+    };
+
+    // (a) Default render: one minimal row — no tasks box, no telemetry lines.
+    toggleHarness.uiCalls.length = 0;
+    toggleSlot.render(toggleView, toggleProps);
+    const defaultKeys = renderedKeys();
+    for (const expected of [
+        "opencode-mission-control-minimal",
+        "opencode-mission-control-minimal-row",
+        "opencode-mission-control-status-dot",
+        "opencode-mission-control-status-label",
+        "opencode-mission-control-status-sub",
+        "opencode-mission-control-tasks-summary",
+        "opencode-mission-control-minimal-spacer",
+        "opencode-mission-control-settings",
+        "opencode-mission-control-refresh",
+    ]) {
+        assert(defaultKeys.includes(expected), "default bar must render: " + expected);
+    }
+    for (const absent of [
+        "opencode-mission-control-tasks-header",
+        "opencode-mission-control-status-activity",
+        "opencode-mission-control-status-perf",
+    ]) {
+        assert(!defaultKeys.includes(absent), "default bar must not render: " + absent);
+    }
+    assert.strictEqual(toggleTest.getBarExpanded(), false, "the bar starts collapsed");
+
+    // (b) Toggling expands the two-box layout and arms the auto-collapse.
+    toggleTest.toggleBar();
+    assert.strictEqual(toggleTest.getBarExpanded(), true);
+    toggleHarness.uiCalls.length = 0;
+    toggleSlot.render(toggleView, toggleProps);
+    const expandedKeys = renderedKeys();
+    for (const expected of [
+        "opencode-mission-control-tasks",
+        "opencode-mission-control-tasks-header",
+        "opencode-mission-control-session",
+        "opencode-mission-control-status-top",
+    ]) {
+        assert(expandedKeys.includes(expected), "expanded bar must render: " + expected);
+    }
+    for (const absent of [
+        "opencode-mission-control-minimal",
+        "opencode-mission-control-minimal-row",
+        "opencode-mission-control-minimal-spacer",
+    ]) {
+        assert(!expandedKeys.includes(absent), "expanded bar must not render: " + absent);
+    }
+    const armedDelays = collapseDelays().filter((entry) => !entry.cancelled);
+    assert.strictEqual(armedDelays.length, 1, "expanding arms exactly one uncancelled auto-collapse delay");
+    assert.strictEqual(armedDelays[0].seconds, toggleTest.BAR_COLLAPSE_SECONDS);
+
+    // (c) The armed callback collapses the bar when the countdown elapses.
+    armedDelays[0].fn();
+    assert.strictEqual(toggleTest.getBarExpanded(), false, "the elapsed countdown must collapse the bar");
+    toggleHarness.uiCalls.length = 0;
+    toggleSlot.render(toggleView, toggleProps);
+    const elapsedKeys = renderedKeys();
+    assert(elapsedKeys.includes("opencode-mission-control-minimal"), "the bar must be minimal again after auto-collapse");
+    assert(!elapsedKeys.includes("opencode-mission-control-tasks-header"), "the tasks box must be gone after auto-collapse");
+
+    // (d) Toggling while expanded collapses immediately and cancels the timer.
+    toggleTest.expandBar();
+    const beforeToggle = collapseDelays();
+    const newlyArmed = beforeToggle[beforeToggle.length - 1];
+    assert.strictEqual(newlyArmed.cancelled, false, "expanding arms a fresh delay");
+    toggleTest.toggleBar();
+    assert.strictEqual(toggleTest.getBarExpanded(), false, "toggling while expanded collapses immediately");
+    assert.strictEqual(newlyArmed.cancelled, true, "collapsing must cancel the armed countdown");
+
+    // (e) Collapsing while already collapsed is a no-op: no redraw.
+    let toggleFires = 0;
+    const toggleListener = () => { toggleFires += 1; };
+    toggleTest.changed.Connect(toggleListener);
+    toggleTest.collapseBar();
+    assert.strictEqual(toggleFires, 0, "collapseBar while collapsed must not fire changed");
+    toggleTest.changed.Disconnect(toggleListener);
+
+    // (f) Re-expanding arms a NEW delay entry; the previous one stays cancelled.
+    toggleTest.expandBar();
+    const allCollapseDelays = collapseDelays();
+    assert.strictEqual(allCollapseDelays.length, 3, "each expansion arms its own delay entry");
+    assert.strictEqual(allCollapseDelays[2].cancelled, false, "the newest delay is armed");
+    assert.strictEqual(allCollapseDelays[1].cancelled, true, "the previously cancelled delay stays cancelled");
+
+    // (g) Invalid health: pressing the minimal row opens settings, not the bar.
+    toggleTest.collapseBar();
+    assert.strictEqual(toggleTest.getBarExpanded(), false);
+    toggleTest.setHealth({ state: "invalid" });
+    toggleHarness.uiCalls.length = 0;
+    toggleSlot.render(toggleView, toggleProps);
+    const minimalCall = toggleHarness.uiCalls.find(
+        (call) => call.fn === "col" && call.args[0] && call.args[0].key === "opencode-mission-control-minimal"
+    );
+    assert(minimalCall, "minimal bar container missing for the invalid-state press");
+    assert.strictEqual(typeof minimalCall.args[0].onPress, "function");
+    minimalCall.args[0].onPress();
+    assert.deepStrictEqual(toggleHarness.dialogOpens, ["opencode-mission-control-settings"], "invalid state must open the settings dialog");
+    assert.strictEqual(toggleTest.getBarExpanded(), false, "pressing the invalid-state minimal row must not expand");
+
+    // (h) Disposing cleanup cancels an armed collapse timer.
+    toggleTest.expandBar();
+    const armedForDispose = collapseDelays();
+    const disposeEntry = armedForDispose[armedForDispose.length - 1];
+    assert.strictEqual(disposeEntry.cancelled, false);
+    toggleHarness.disposing.Fire();
+    assert.strictEqual(disposeEntry.cancelled, true, "Disposing cleanup must cancel the armed collapse timer");
 
     console.log("Mission Control telemetry mocked validation passed: " + pluginPath);
 }

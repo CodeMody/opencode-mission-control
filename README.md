@@ -36,8 +36,9 @@ workspace, and activity:
 
 ![Mission Control dashboard](docs/images/mission-control-dashboard.png)
 
-The session bar in an active session — the Tasks box and server status above
-the composer:
+The session bar in an active session, expanded — the Tasks box and server
+status above the composer (the bar starts as a single minimal line; click it
+to expand):
 
 ![Mission Control session bar](docs/images/mission-control-session-bar.png)
 
@@ -68,29 +69,42 @@ route that bar is replaced by the full dashboard described above.
 Inspector" or any other plugin. If you are looking for the task checklist or
 the running-subagents panel, it is part of this plugin.
 
-The bar is a single row with two panels of equal height:
+The bar starts **collapsed as a single minimal line**: a status dot, the
+status label (e.g. **Online**), a sub line (e.g. `3 models`), a task summary
+(`2/5 tasks · 1 subagent running` or `No tasks yet`), and the settings and
+refresh icon buttons.
 
-- **Tasks box (left).** Contains the main session's task checklist (✓ done,
-  ● in progress, ○ pending) parsed from `todowrite`-style tool events, plus
-  planned steps, the running subagents (with token usage and cost), and the
-  most recent active tool. Its header shows a checklist icon, the label
-  **Tasks**, a `done/total` count badge, and a chevron.
-  - *Expand/collapse:* click the header to toggle. Collapsed, it shows a
-    one-line summary such as `3/5 tasks · 2 subagents running` (or `No tasks
-    yet`); expanded, it shows the full checklist and one row per running
-    subagent.
+- **Expand:** click the minimal bar to open the full two-box layout — the
+  Tasks box and the server status panel side by side, with every detail line
+  (activity, perf, history, warnings). Expanding also forces the Tasks-box
+  checklist open. If the server configuration is invalid (**Check URL**
+  state), clicking the minimal bar opens the settings dialog instead of
+  expanding.
+- **Auto-collapse:** 5 seconds after expanding, the bar collapses back to
+  the minimal line on its own. Clicking the expanded bar collapses it
+  immediately; every expand restarts the 5-second countdown.
+- **Tasks box (left, expanded view).** Contains the main session's task
+  checklist (✓ done, ● in progress, ○ pending) parsed from `todowrite`-style
+  tool events, plus planned steps, the running subagents (with token usage
+  and cost), and the most recent active tool. Its header shows a checklist
+  icon, the label **Tasks**, a `done/total` count badge, and a chevron.
+  - *Expand/collapse:* inside the expanded view, click the header to toggle.
+    Collapsed, it shows a one-line summary such as `3/5 tasks · 2 subagents
+    running` (or `No tasks yet`); expanded, it shows the full checklist and
+    one row per running subagent.
   - The open/closed state and the selected subagent are persisted in the
     plugin's `tasks` store (`{ expanded, selected }`), so they survive
     re-renders.
-- **Server status (right).** The server status line (see [Server
-  status](#server-status)) plus the settings and refresh buttons; clicking the
-  panel re-checks the server.
+- **Server status (right, expanded view).** The server status line (see
+  [Server status](#server-status)) plus the settings and refresh buttons;
+  clicking the panel re-checks the server.
 
 Session task data is cached and refreshed at most every 4 seconds.
 
 > **About a detached "2 subagents" chip:** Mission Control shows the running
-> subagent count *inside* the Tasks box — in the collapsed summary and as
-> per-subagent rows — and does not draw a small detached chip near the
+> subagent count inside its own session bar — in the minimal line's task
+> summary and, when expanded, in the Tasks box (collapsed summary and
+> per-subagent rows) — and does not draw a small detached chip near the
 > composer. Such a chip is therefore not rendered by this plugin; it may come
 > from the OpenCode host UI, which Mission Control neither draws nor controls.
 
@@ -103,9 +117,10 @@ the configured server exposes telemetry endpoints (`/health`, `/v1/status`,
 
 ### Perf line and history
 
-The server tile and the session bar show a compact perf line from
-`/v1/status` and `/metrics`: the running model (when the server reports one),
-live generation and prefill tokens/s, or the last-request rates when idle.
+The server tile and the session bar's expanded view show a compact perf line
+from `/v1/status` and `/metrics`: the running model (when the server reports
+one), live generation and prefill tokens/s, or the last-request rates when
+idle.
 Best decode/prefill rates and KV capacity live in the tile's tooltip and
 detail lines. Below it, a history line and sparkline keep the last 20 perf
 samples (gen/prefill rates) so short bursts and idle periods are visible at
