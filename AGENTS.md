@@ -8,8 +8,9 @@ was verified against the code; `init.js` is the source of truth.
 - **Mission Control** is an OpenCode GUI plugin: a read-only dashboard (new-session
   and Home routes) plus a compact status bar (active sessions).
 - The repository folder is `opencode-mission-control`; the OpenCode plugin id in
-  `plugin.toml` is `mission-control`. The two are independent — **never rename
-  the plugin id**.
+  `plugin.toml` is `opencode-mission-control` — the two match since 1.23.0 (the
+  old `mission-control` id was a holdover; the aligned id is canonical, do not
+  revert it).
 - On a user machine the plugin is installed at
   `~/.config/opencode/plugins/opencode-mission-control` (folder name follows the
   repository; the id still comes from `plugin.toml`).
@@ -59,10 +60,17 @@ Full threat model: `docs/SECURITY.md`. These review fixes must survive any edit:
   enriched commit.
 - Never replace an online panel with the telemetry-less baseline during steady
   polls (`if (!isOnlineHealth()) setHealth(baseline)`).
-- The session bar is wrapped in `view.Memo` keyed by `sessionBarVersion()`,
-  which covers everything the bar renders (health key, store versions, locale,
-  theme, session/child versions, task-content signatures).
-- Sibling nodes need stable unique keys (e.g. `mission-control-subagent-row-<key>`).
+- The session bar is two `view.Memo` subtrees: the **Tasks box** (keyed by
+  task-content signatures, tasks-store version, locale, theme, and
+  session/child versions — never health) and the **status panel** (keyed by
+  server-store version, locale, theme, session id, and exactly the fields it
+  renders: label/sub/activity/perf/warnings/history/dot/quiet/help). Health
+  jitter must never rebuild the Tasks box; the status panel's key covers the
+  hover tooltip (`help`) so the panel is never stale.
+- Dashboard tiles render last-good payloads (stats/VCS/git) while a refetch is
+  in flight, and the dashboard render sits behind an error boundary: a tile
+  error shows a message instead of blanking the slot.
+- Sibling nodes need stable unique keys (e.g. `opencode-mission-control-subagent-row-<key>`).
 - `changed.Fire()` on task refetch fires only when cached task content actually
   changes (`previous.sig !== next.sig`); identical refetches must not redraw.
 

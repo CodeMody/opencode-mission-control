@@ -69,6 +69,11 @@ function loadPlugin() {
         // committed health object exactly as the render path sees it.
         pollHealth,
         getHealth: () => health,
+        // Update-interval hooks: the user-controlled probe cadence.
+        readSettings,
+        pollSeconds,
+        tickSeconds,
+        serverStore,
     };
 ` + source.slice(closing);
 
@@ -224,6 +229,24 @@ async function main() {
     const endpoint = test.parseServerUrl("http://example.test/v1");
     assert(endpoint, "server URL should parse");
 
+    // Update interval is user-controlled, defaults to near real-time on
+    // visible routes, and is clamped to safe ranges.
+    assert.strictEqual(test.readSettings().pollIntervalSeconds, 2);
+    assert.strictEqual(test.readSettings().pollBackgroundIntervalSeconds, 15);
+    assert.strictEqual(test.pollSeconds(), 2, "draft route uses the active interval");
+    assert.strictEqual(test.tickSeconds(), 30, "resource/clock tick stays slow so stats/vcs do not refetch per probe");
+    const intervalSettings = test.readSettings();
+    test.serverStore.Set({ ...intervalSettings, pollIntervalSeconds: 5, pollBackgroundIntervalSeconds: 30 });
+    assert.strictEqual(test.pollSeconds(), 5);
+    assert.strictEqual(test.tickSeconds(), 30, "tick is independent of the probe interval");
+    test.serverStore.Set({ ...test.readSettings(), pollIntervalSeconds: 0, pollBackgroundIntervalSeconds: 1 });
+    assert.strictEqual(test.readSettings().pollIntervalSeconds, 1, "active interval clamps to minimum");
+    assert.strictEqual(test.readSettings().pollBackgroundIntervalSeconds, 5, "background interval clamps to minimum");
+    test.serverStore.Set({ ...test.readSettings(), pollIntervalSeconds: 999, pollBackgroundIntervalSeconds: 9999 });
+    assert.strictEqual(test.readSettings().pollIntervalSeconds, 60, "active interval clamps to maximum");
+    assert.strictEqual(test.readSettings().pollBackgroundIntervalSeconds, 300, "background interval clamps to maximum");
+    test.serverStore.Set({ ...test.readSettings(), pollIntervalSeconds: 2, pollBackgroundIntervalSeconds: 15 });
+
     // Available telemetry enriches, but does not replace, the model-list result.
     harness.resetRequests();
     harness.setHttp(routeResponder({
@@ -273,7 +296,7 @@ async function main() {
             live: {
                 state: "generating",
                 tok_s: 12.5,
-                prompt_tok_s: 200,
+                prefill_tok_s: 200,
                 generation_tok_s: 12.5,
                 prompt_tokens: 100,
                 generated: 50,
@@ -331,12 +354,18 @@ async function main() {
     assert(availablePresentation.activity.includes("generated"));
     assert(availablePresentation.activity.includes("2 running"));
     assert(availablePresentation.activity.includes("KV 1K/4K"));
-    assert(availablePresentation.hardware.includes("up 1h 1m"));
+    assert(availablePresentation.help.includes("up 1h 1m"), "uptime lives in the tooltip");
     assert(availablePresentation.hardware.includes("Test GPU"));
-    assert(availablePresentation.hardware.includes("RAM 12/32 GiB"));
+    assert(availablePresentation.help.includes("RAM 12/32 GiB"), "RAM lives in the tooltip");
     assert(availablePresentation.help.includes("engine engine-1"));
     assert(availablePresentation.help.includes("best 15 gen tok/s"));
     assert(availablePresentation.help.includes("last request"));
+    assert.strictEqual(available.healthModel, "model-a");
+    assert.strictEqual(available.livePromptTokS, 200);
+    assert(availablePresentation.perf.includes("model-a"), "perf line shows running model");
+    assert(availablePresentation.perf.includes("12.5 tok/s gen"), "perf line shows live gen rate");
+    assert(availablePresentation.perf.includes("200 tok/s prefill"), "perf line shows live prefill rate");
+    assert(availablePresentation.help.includes("best 15 gen"), "best rates live in the tooltip");
 
     // Missing and failing optional endpoints leave the normal online result intact.
     harness.resetRequests();
@@ -610,7 +639,7 @@ async function main() {
     const view = { Handler: (callback) => callback, Memo: (key, version, build) => build() };
     assert.strictEqual(harness.slots.length, 3);
     for (const slot of harness.slots) {
-        slot.render(view, { draft: slot.id !== "composer-mission-control", sessionId: "session-1" });
+        slot.render(view, { draft: slot.id !== "opencode-mission-control-composer", sessionId: "session-1" });
     }
 
     // ---- Session bar render-stability regressions --------------------------
@@ -631,20 +660,22 @@ async function main() {
             return node;
         },
     };
-    const composerSlot = harness.slots.find((slot) => slot.id === "composer-mission-control");
+    const composerSlot = harness.slots.find((slot) => slot.id === "opencode-mission-control-composer");
     assert(composerSlot, "composer slot missing");
     const barProps = { draft: false, sessionId: "session-1" };
     composerSlot.render(memoView, barProps);
     composerSlot.render(memoView, barProps);
-    assert.strictEqual(barBuilds, 1, "identical redraws must reuse the memoized session bar");
+    // Two independent memos: the Tasks box and the status panel. Identical
+    // redraws must reuse both cached subtrees.
+    assert.strictEqual(barBuilds, 2, "identical redraws must reuse the memoized session bar subtrees");
     harness.services.Models.Changed.Fire();
     composerSlot.render(memoView, barProps);
-    assert.strictEqual(barBuilds, 1, "unrelated signal fires must not rebuild the session bar");
+    assert.strictEqual(barBuilds, 2, "unrelated signal fires must not rebuild the session bar");
     test.setHealth({ state: "online", liveTokS: 99.5 });
     composerSlot.render(memoView, barProps);
-    assert.strictEqual(barBuilds, 2, "changed telemetry must rebuild the session bar");
+    assert.strictEqual(barBuilds, 3, "changed telemetry must rebuild only the status panel, not the Tasks box");
     composerSlot.render(memoView, barProps);
-    assert.strictEqual(barBuilds, 2, "identical redraws after a rebuild must reuse the subtree");
+    assert.strictEqual(barBuilds, 3, "identical redraws after a rebuild must reuse the subtrees");
 
     // The session-task fetch must only fire the global changed signal when
     // the parsed content actually changed. An identical refetch (every 4s per
@@ -699,17 +730,17 @@ async function main() {
         }
     }
     for (const expected of [
-        "mission-control-tasks",
-        "mission-control-session",
-        "mission-control-tasks-header",
-        "mission-control-tasks-summary",
-        "mission-control-status-dot",
-        "mission-control-status-label",
-        "mission-control-status-sub",
-        "mission-control-status-top",
-        "mission-control-status-activity",
-        "mission-control-settings",
-        "mission-control-refresh",
+        "opencode-mission-control-tasks",
+        "opencode-mission-control-session",
+        "opencode-mission-control-tasks-header",
+        "opencode-mission-control-tasks-summary",
+        "opencode-mission-control-status-dot",
+        "opencode-mission-control-status-label",
+        "opencode-mission-control-status-sub",
+        "opencode-mission-control-status-top",
+        "opencode-mission-control-status-activity",
+        "opencode-mission-control-settings",
+        "opencode-mission-control-refresh",
     ]) {
         assert(barKeys.includes(expected), "session bar node missing stable key: " + expected);
     }
@@ -770,9 +801,9 @@ async function main() {
         assert.strictEqual(pollFires[0].snapshot.state, "online");
         assert.strictEqual(pollFires[0].snapshot.uptimeSeconds, undefined, "first render is the models-only baseline");
         assert(pollFires[0].texts.includes("3 models"), "baseline shows the model count");
-        assert(!pollFires[0].texts.includes("mission-control-status-activity"), "baseline has no activity line");
+        assert(!pollFires[0].texts.includes("opencode-mission-control-status-activity"), "baseline has no activity line");
         assert.strictEqual(pollFires[1].snapshot.uptimeSeconds, 100, "enriched result must commit in the same poll");
-        assert(pollFires[1].texts.includes("mission-control-status-activity"), "enriched render includes the activity line");
+        assert(pollFires[1].texts.includes("opencode-mission-control-status-activity"), "enriched render includes the activity line");
 
         // Steady state, identical telemetry: the retained presentation must
         // not be touched at all. Before the fix every poll re-committed the
@@ -795,7 +826,7 @@ async function main() {
         await test.pollHealth(true);
         assert.strictEqual(pollFires.length, 3, "changed telemetry must commit exactly once");
         assert.strictEqual(pollFires[2].snapshot.uptimeSeconds, 200);
-        assert(pollFires[2].texts.includes("mission-control-status-activity"), "the single commit must include the activity line");
+        assert(pollFires[2].texts.includes("opencode-mission-control-status-activity"), "the single commit must include the activity line");
 
         // Telemetry that disappears from the server is eventually removed,
         // not retained forever: once the optional endpoints stop answering,
@@ -811,7 +842,7 @@ async function main() {
         assert.strictEqual(pollFires.length, 4, "telemetry removal must commit once");
         assert.strictEqual(pollFires[3].snapshot.uptimeSeconds, undefined, "stale uptime must be dropped");
         assert.strictEqual(pollFires[3].snapshot.liveState, undefined, "stale live state must be dropped");
-        assert(!pollFires[3].texts.includes("mission-control-status-activity"), "activity line must be removed");
+        assert(!pollFires[3].texts.includes("opencode-mission-control-status-activity"), "activity line must be removed");
 
         // The reduced state is stable: identical follow-up polls stay quiet.
         pollPhase = "telemetry-gone-steady";

@@ -7,16 +7,21 @@ new-session (draft) screen and Home, and a compact status bar to active
 sessions. It reports the status of a generic OpenAI-compatible server, the
 active model and agent, workspace git state, and 7-day activity.
 
-The project folder / repository is named `opencode-mission-control` so the
-GitHub repository is obvious. The OpenCode plugin id remains `mission-control`
-(declared in `plugin.toml`); the repository name and the plugin id are
-independent.
+> **Version 1.23.0** adds generic telemetry features on top of 1.22.0: a live
+> perf line with a history sparkline, threshold warnings, an all-models
+> dialog, a Stats dialog, configurable probe intervals with offline backoff,
+> and on/off feature toggles. See
+> [Server telemetry features](#server-telemetry-features).
+
+The project folder / repository is named `opencode-mission-control`, and the
+OpenCode plugin id matches it (declared in `plugin.toml`): repository name
+and plugin id are the same since 1.23.0.
 
 | | |
 |---|---|
 | Repository | `opencode-mission-control` |
-| Plugin id | `mission-control` (in `plugin.toml`) |
-| Version | 1.22.0 (GUI contract `1.22`) |
+| Plugin id | `opencode-mission-control` (in `plugin.toml`) |
+| Version | 1.23.0 (GUI contract `1.22`) |
 | Capabilities | `network`, `process` (see [Capabilities](#capabilities)) |
 | Stores | `server` (connection settings), `tasks` (session-bar UI state) |
 | Dependencies | none — the host provides `@opencode/plugin` and `@opencode/ui` |
@@ -40,12 +45,12 @@ the composer:
 
 ### Dashboard (draft and Home routes)
 
-Four tiles under a header with a greeting, clock, settings button, and refresh
-button:
+Four tiles under a header with a greeting, clock, a **Stats** button, a
+settings button, and a refresh button:
 
 | Tile | Contents |
 |---|---|
-| **OpenAI server** | Health of the configured server (see [Server status](#server-status)): model count, loaded models, context window, slots, KV cache, queue limits, live throughput, and — when the server exposes telemetry — GPU, RAM, and uptime. Click to re-check; opens the settings dialog when the URL is invalid. |
+| **OpenAI server** | Health of the configured server (see [Server status](#server-status)): model count, loaded models, context window, slots, KV cache, queue limits, live throughput, and — when the server exposes telemetry — GPU, RAM, uptime, a live perf line, a recent gen/prefill history sparkline, and threshold warnings (see [Server telemetry features](#server-telemetry-features)). The tile carries an **All models…** button. Click to re-check; opens the settings dialog when the URL is invalid. |
 | **Model** | The current composer model and agent, context/output limits, aggregated recorded usage for that model (steps, input/output tokens, cache-hit percentage), and whether the model is loaded on the server. |
 | **Workspace** | The current folder, git branch, working-tree state (clean / N changed / detached HEAD / not a git repository), and `+`/`−` line counts. Click to copy the folder path. |
 | **Activity** | A 7-day steps bar chart, today's and the week's totals, a streak badge, token summary (input / output / reasoning / cache), and the top model by steps. |
@@ -89,6 +94,72 @@ Session task data is cached and refreshed at most every 4 seconds.
 > composer. Such a chip is therefore not rendered by this plugin; it may come
 > from the OpenCode host UI, which Mission Control neither draws nor controls.
 
+## Server telemetry features
+
+These features build on the generic OpenAI-compatible probe and light up when
+the configured server exposes telemetry endpoints (`/health`, `/v1/status`,
+`/metrics`, `/v1/models`). They can be turned off individually in Settings →
+[FEATURES](#feature-toggles) (all on by default).
+
+### Perf line and history
+
+The server tile and the session bar show a compact perf line from
+`/v1/status` and `/metrics`: the running model (when the server reports one),
+live generation and prefill tokens/s, last-request rates, best decode/prefill
+rates, and KV capacity. Below it, a history line and sparkline keep the last
+20 perf samples (gen/prefill rates) so short bursts and idle periods are
+visible at a glance.
+
+### Threshold warnings
+
+When a threshold is crossed, a warning line appears on the server tile and a
+single toast is shown per crossing (not repeated while the condition holds):
+
+| Warning | Threshold |
+|---|---|
+| GPU temperature | ≥ 85 °C |
+| VRAM used | ≥ 95 % of total |
+| KV cache used | ≥ 90 % of capacity |
+| Queued requests | ≥ 4 |
+
+### All models dialog
+
+The **All models…** button on the server tile opens a dialog listing every
+model from `GET /v1/models` with its status, slots, KV type, context window,
+and running/queued counts.
+
+### Offline backoff and probe intervals
+
+Probe intervals are configurable in the settings dialog: **Update interval**
+(default 2 s, range 1–60) on dashboard/session routes and **Background
+update interval** (default 15 s, range 5–300) otherwise; the next probe is
+scheduled from the start of the previous one. While the server is
+unreachable, the delay doubles each failed probe (exponential backoff, capped
+at 30 s) and resets on the first successful probe; turning **Offline
+backoff** off keeps the fixed interval.
+
+## Stats dialog
+
+The **Stats** button in the dashboard header opens a year view built from
+`/api/experimental/session/stats`: a large total-token count (input + output
++ reasoning + cache reads/writes), a Monday-first week × weekday heatmap of
+per-day steps with month labels and per-day tooltips, and footer stats for
+best streak, active days, and session count. Data is served from the same
+stats resource the Activity tile uses.
+
+## Feature toggles
+
+The settings dialog has a **FEATURES** section with one switch per optional
+feature. Changes apply on Save; turning warnings off also suppresses their
+toasts.
+
+| Toggle | Controls |
+|---|---|
+| Perf history | The history line and sparkline on the server tile and session bar. |
+| Threshold warnings | The GPU temp / VRAM / KV / queue warnings and their toasts. |
+| All models button | The **All models…** button on the server tile. |
+| Offline backoff | Exponential probe delay while the server is unreachable (capped at 30 s). |
+
 ## Installation
 
 This repository is the plugin source. It has no build step and no npm
@@ -98,8 +169,8 @@ dependencies; `init.js` is loaded directly by the OpenCode host.
 
 Copy the repository folder into OpenCode's plugin directory. The repository
 folder and the installed folder can both be named `opencode-mission-control`.
-The OpenCode plugin id stays `mission-control` (it comes from `plugin.toml`)
-regardless of the folder name:
+The OpenCode plugin id is `opencode-mission-control` (it comes from
+`plugin.toml`) regardless of the folder name:
 
 ```sh
 cp -r /path/to/opencode-mission-control ~/.config/opencode/plugins/opencode-mission-control
@@ -109,8 +180,8 @@ OpenCode discovers the plugin from that directory. Verify with:
 
 ```sh
 opencode plugin list
-# ID               VERSION  SOURCE
-# mission-control  local    /home/<you>/.config/opencode/plugins/opencode-mission-control
+# ID                        VERSION  SOURCE
+# opencode-mission-control  local    /home/<you>/.config/opencode/plugins/opencode-mission-control
 ```
 
 Restart OpenCode (or start a new session) if the plugin does not appear.
@@ -133,10 +204,14 @@ from OpenCode's settings under **Server connection → Configure…**.
 | **API KEY** | Optional raw bearer token. Used only when the env-file field is empty. |
 | **ENV FILE** | Optional dotenv file at any full path. Takes precedence over the raw API key. |
 | **ENV KEY NAME** | Variable to read from the env file. Defaults to `API_KEY`. |
+| **UPDATE INTERVAL (SECONDS)** | How often the server is re-probed on the new-session, Home, and session screens. Default `2` (range 1–60). |
+| **BACKGROUND UPDATE INTERVAL (SECONDS)** | Probe interval when no dashboard/session route is visible. Default `15` (range 5–300). |
+| **FEATURES** | On/off switches for the optional features (see [Feature toggles](#feature-toggles)). All on by default. |
 
 Settings are persisted in the plugin's `server` store
-(`{ url, apiKey, envFile, envKey }`) in OpenCode's local storage on your
-machine. Saving re-probes the server immediately.
+(`{ url, apiKey, envFile, envKey, pollIntervalSeconds, pollBackgroundIntervalSeconds, showPerfHistory, showWarnings, showModelsButton, offlineBackoff }`)
+in OpenCode's local storage on your machine. Saving re-probes the server
+immediately.
 
 ### Server URL
 
@@ -204,8 +279,12 @@ The server tile polls `GET <base>/models` (2-second per-request timeout,
 | **Error** | Any other HTTP error from the models probe. |
 | **Check API key** | The configured credential could not be resolved (env file unreadable or variable missing). |
 
-Polling runs every 15 seconds while a dashboard route is visible and every 45
-seconds otherwise; the UI ticks every 30/60 seconds respectively.
+Polling runs every 2 seconds while a dashboard route is visible and every 15
+seconds otherwise (both configurable in the settings dialog; see
+[Configuration](#configuration)), scheduled from the start of the previous
+probe. While the server is unreachable, the delay doubles each failed probe
+up to a 30-second cap when **Offline backoff** is enabled. The UI ticks every
+30/60 seconds respectively.
 
 ## Telemetry endpoints (optional)
 

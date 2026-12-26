@@ -22,9 +22,10 @@ reads, and never logs or renders secrets.
 
 ### Storage
 
-- Settings (`url`, `apiKey`, `envFile`, `envKey`) are persisted in the plugin's
-  `server` store — OpenCode's local plugin storage on the user's machine.
-  They are never written into repository files.
+- Settings (`url`, `apiKey`, `envFile`, `envKey`, probe intervals, feature
+  toggles) are persisted in the plugin's `server` store — OpenCode's local
+  plugin storage on the user's machine. They are never written into repository
+  files.
 - The API key field is a masked (secure) input.
 - **No real credentials should ever be committed to this repository** or any
   repository: no `.env` files, no keys, no settings dumps containing secrets.
