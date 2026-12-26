@@ -1,0 +1,52 @@
+# Basalt branch
+
+Everything Basalt-related built on top of Mission Control 1.22.0 (26 Dec 2026).
+The plugin files here are byte-identical to the versions installed and tested
+live on the author's machine (Mission Control 1.23.0, Basalt Server Control 1.1.0).
+
+## Mission Control (`init.js`, `plugin.toml`) — v1.23.0
+
+- Perf line on the server tile and session bar from Basalt `/v1/status` +
+  `/metrics` (live gen/prefill tok/s, best rates, quant/KV, KV capacity,
+  hardware fallback).
+- Configurable probe interval (foreground/background) persisted in the
+  `server` store, scheduled from probe start.
+- Session-tab flicker fix: independent memos for the tasks box and status
+  panel; dashboard last-good caching so refetches no longer reset the view
+  to "Loading activity…".
+- API-equivalent $ cost estimate (hypothetical, clearly labelled `≈$… API-equiv.`;
+  recorded cost stays `$0`). Rates for Qwen4 / Qwen4 refusals, Muse Glimmer
+  1.5, Mistral 5 Nano; reasoning bills as output, cache writes at input rate.
+- Offline probe backoff (exponential doubling, cap 30 s).
+- Perf/usage history ring buffer (20 samples) on the server tile and session bar.
+- Four threshold warnings (GPU temp ≥85 °C, VRAM ≥95 %, KV ≥90 %, queue ≥4)
+  with a one-shot toast per crossing.
+- All-models detail dialog from `/v1/models`.
+- Model load/unload via `POST /v1/load` / `POST /v1/unload` in the models dialog.
+- Basalt web bench ported from `serve/web/bench.js` (conv/struct/prose/prefill
+  fixtures, delta vs. previous run, persisted history of last 12 runs).
+- Stats dialog: year heatmap, total tokens, best streak / active days /
+  sessions, opened from the dashboard header.
+- On/off toggles for all of the above in Settings → FEATURES (default on).
+
+The plugin identity was renamed to `opencode-mission-control`
+(`OpenCode Mission Control`) to avoid collisions with the author's local
+plugin of the same name; all `mission-control-*` UI keys were renamed to
+match. The telemetry test expectations were updated accordingly.
+
+## Basalt Server Control (`basalt-server-control/`)
+
+Standalone plugin (v1.1.0) extracted from the author's local Mission Control:
+a thin bar above the typing bar on draft and in sessions that starts the
+server via `D:\Basalt\launchers\start-basalt-all.cmd` while offline and stops
+it via `D:\Basalt\stop-basalt.cmd` while online. URL, API key, and both
+commands are editable at runtime in its settings dialog. Capabilities:
+`network`, `process`.
+
+## Tests
+
+- `tests/mission-control-telemetry.test.cjs` — updated upstream test;
+  passes against this branch's `init.js`:
+  `node tests/mission-control-telemetry.test.cjs init.js`
+- Additional harnesses used during development (render, features,
+  load/bench, flicker, dashboard cache, stats) live outside this repo.

@@ -1,6 +1,6 @@
 {
   "name": "mission-control",
-  "version": "1.22.0",
+  "version": "1.23.0",
   "license": "SEE LICENSE IN LICENSE",
   "exports": {
     "./gui-experimental": "./plugin.toml"

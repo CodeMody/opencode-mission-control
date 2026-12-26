@@ -7,10 +7,22 @@ const ui = require("@opencode/ui");
 
 const DEFAULT_SERVER_URL = "http://127.0.0.1:8080/v1";
 const SETTINGS_STORE = "server";
-const SETTINGS_DIALOG_ID = "server-settings";
+const SETTINGS_DIALOG_ID = "opencode-mission-control-settings";
+const MODELS_DIALOG_ID = "opencode-mission-control-models";
+const BENCH_DIALOG_ID = "opencode-mission-control-bench";
+const STATS_DIALOG_ID = "opencode-mission-control-stats";
+const BENCH_HISTORY_MAX = 12;
+const LOAD_TIMEOUT_SECONDS = 180;
+const BENCH_TIMEOUT_SECONDS = 600;
+const OFFLINE_BACKOFF_MAX_SECONDS = 30;
+const PERF_HISTORY_MAX = 20;
 const STATS_PATH = "/api/experimental/session/stats?tools=none";
-const POLL_ACTIVE_SECONDS = 15;
-const POLL_IDLE_SECONDS = 45;
+const DEFAULT_POLL_INTERVAL_SECONDS = 2;
+const DEFAULT_POLL_BACKGROUND_INTERVAL_SECONDS = 15;
+const MIN_POLL_INTERVAL_SECONDS = 1;
+const MAX_POLL_INTERVAL_SECONDS = 60;
+const MIN_POLL_BACKGROUND_INTERVAL_SECONDS = 5;
+const MAX_POLL_BACKGROUND_INTERVAL_SECONDS = 300;
 const TICK_ACTIVE_SECONDS = 30;
 const TICK_IDLE_SECONDS = 60;
 const PICKER_SETTLE_SECONDS = 0.15;
@@ -148,6 +160,20 @@ function clamp(value, lo, hi) {
     return value;
 }
 
+function intervalSetting(value, fallback, min, max) {
+    const n = finite(value);
+    if (n === null) return fallback;
+    return clamp(Math.round(n), min, max);
+}
+
+function intervalError(raw, min, max) {
+    const message = "Enter a number between " + min + " and " + max + " seconds.";
+    if (typeof raw !== "string" || raw.trim() === "") return message;
+    const n = finite(raw.trim());
+    if (n === null || n < min || n > max) return message;
+    return "";
+}
+
 function merge(base, extra) {
     const out = {};
     for (const key in base) out[key] = base[key];
@@ -184,6 +210,42 @@ function fmtMoney(value) {
     if (n >= 1000) return "$" + String(Math.round(n));
     if (n >= 0.005) return "$" + n.toFixed(2);
     return "<$0.01";
+}
+
+// Hypothetical API-equivalent rates (per 1M tokens, Dec 2026 listings) for
+// the locally hosted Basalt models, which are recorded at $0. Estimates are
+// labelled API-equiv. everywhere and never touch recorded cost.
+const BASALT_API_RATES = [
+    { match: "qwen4-35b-a3b-refusals", input: 0.065, output: 0.75, cacheRead: 0.0325 },
+    { match: "qwen4-35b-a3b", input: 0.065, output: 0.75, cacheRead: 0.0325 },
+    { match: "muse-glimmer", input: 0.3, output: 1.2, cacheRead: 0.04 },
+    { match: "mistral-5", input: 0.105, output: 0.3, cacheRead: 0.0125 },
+];
+
+function apiRateFor(modelId) {
+    const id = textOf(modelId).toLowerCase();
+    if (id === "") return null;
+    for (const rate of BASALT_API_RATES) {
+        if (id.indexOf(rate.match) >= 0) return rate;
+    }
+    return null;
+}
+
+function apiEquivalentCost(modelId, usage) {
+    const rate = apiRateFor(modelId);
+    if (!rate || !isRecord(usage)) return null;
+    const input = Math.max(0, finite(usage.input) || 0);
+    const output = Math.max(0, finite(usage.output) || 0) + Math.max(0, finite(usage.reasoning) || 0);
+    const cacheRead = Math.max(0, finite(usage.cacheRead) || 0);
+    const cacheWrite = Math.max(0, finite(usage.cacheWrite) || 0);
+    if (input + output + cacheRead + cacheWrite <= 0) return null;
+    return (input * rate.input + output * rate.output + cacheRead * rate.cacheRead + cacheWrite * rate.input) / 1000000;
+}
+
+function apiEstimateText(modelId, usage) {
+    const cost = apiEquivalentCost(modelId, usage);
+    if (cost === null || cost <= 0) return "";
+    return "≈" + fmtMoney(cost) + " API-equiv.";
 }
 
 function fmtDuration(seconds) {
@@ -292,6 +354,11 @@ function parseServerUrl(raw) {
         healthUrl: origin + "/health",
         statusUrl: origin + "/v1/status",
         metricsUrl: origin + "/metrics",
+        loadUrl: apiRoot + "/load",
+        unloadUrl: apiRoot + "/unload",
+        chatUrl: /\/models$/i.test(apiRoot)
+            ? apiRoot.replace(/\/models$/i, "") + "/chat/completions"
+            : apiRoot + "/chat/completions",
     };
 }
 
@@ -357,19 +424,32 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const changed = ctx.CreateSignal();
     const dialogChanged = ctx.CreateSignal();
+    const benchChanged = ctx.CreateSignal();
     const tick = ctx.CreateSignal();
 
     const urlEditor = ctx.CreateEditor(DEFAULT_SERVER_URL);
     const apiKeyEditor = ctx.CreateEditor("");
     const envFileEditor = ctx.CreateEditor("");
     const envKeyEditor = ctx.CreateEditor("API_KEY");
+    const pollIntervalEditor = ctx.CreateEditor(String(DEFAULT_POLL_INTERVAL_SECONDS));
+    const pollBackgroundIntervalEditor = ctx.CreateEditor(String(DEFAULT_POLL_BACKGROUND_INTERVAL_SECONDS));
     const tasksStore = Store.Value("tasks", { expanded: false, selected: "" });
     const serverStore = Store.Value(SETTINGS_STORE, {
         url: DEFAULT_SERVER_URL,
         apiKey: "",
         envFile: "",
         envKey: "API_KEY",
+        pollIntervalSeconds: DEFAULT_POLL_INTERVAL_SECONDS,
+        pollBackgroundIntervalSeconds: DEFAULT_POLL_BACKGROUND_INTERVAL_SECONDS,
+        showApiEstimate: true,
+        showPerfHistory: true,
+        showWarnings: true,
+        showModelsButton: true,
+        offlineBackoff: true,
+        showModelControls: true,
+        showBench: true,
     });
+    const benchStore = Store.Value("bench", { runs: [] });
 
     let disposed = false;
     let health = { key: "checking", state: "checking" };
@@ -380,6 +460,18 @@ module.exports = plugin.defineWindow((ctx) => {
     let tickTimer = null;
     let pickerTimer = null;
     let lastCheckedAt = 0;
+    // Last good dashboard resource payloads. While a refetch is in flight
+    // the tiles render these instead of their loading placeholders, so a
+    // refresh transitions cleanly to the newest results.
+    let lastStatsPayload = null;
+    let lastVcsCache = null; // { dir, vcs, status }
+    let perfHistory = [];
+    let offlineStreak = 0;
+    let activeWarningIds = new Set();
+    let featureDraft = null;
+    let loadState = null; // { id, action: "load" | "unload" } while a control request is in flight
+    let benchState = null; // { active, model, rows, msg, result, previous } while/after a bench run
+    let benchModel = "";
 
     function fmtNumber(value, format) {
         const n = finite(value);
@@ -428,10 +520,16 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function pollSeconds() {
-        return isDashboardRoute() ? POLL_ACTIVE_SECONDS : POLL_IDLE_SECONDS;
+        const settings = readSettings();
+        return isDashboardRoute() ? settings.pollIntervalSeconds : settings.pollBackgroundIntervalSeconds;
     }
 
     function tickSeconds() {
+        // The clock tick stays slow on purpose. It is the version key for the
+        // stats/vcs resources, so tying it to the fast health probe made the
+        // Activity and Workspace tiles refetch (and flash their loading
+        // placeholders) on every poll. Server speed/usage still updates at
+        // the probe cadence through the changed signal.
         return isDashboardRoute() ? TICK_ACTIVE_SECONDS : TICK_IDLE_SECONDS;
     }
 
@@ -449,7 +547,46 @@ module.exports = plugin.defineWindow((ctx) => {
         const apiKey = typeof obj.apiKey === "string" ? obj.apiKey : "";
         const envFile = typeof obj.envFile === "string" ? obj.envFile : "";
         const envKey = textOf(obj.envKey).trim() !== "" ? textOf(obj.envKey) : "API_KEY";
-        return { url: url, apiKey: apiKey, envFile: envFile, envKey: envKey };
+        const pollIntervalSeconds = intervalSetting(
+            obj.pollIntervalSeconds,
+            DEFAULT_POLL_INTERVAL_SECONDS,
+            MIN_POLL_INTERVAL_SECONDS,
+            MAX_POLL_INTERVAL_SECONDS
+        );
+        const pollBackgroundIntervalSeconds = intervalSetting(
+            obj.pollBackgroundIntervalSeconds,
+            DEFAULT_POLL_BACKGROUND_INTERVAL_SECONDS,
+            MIN_POLL_BACKGROUND_INTERVAL_SECONDS,
+            MAX_POLL_BACKGROUND_INTERVAL_SECONDS
+        );
+        return {
+            url: url,
+            apiKey: apiKey,
+            envFile: envFile,
+            envKey: envKey,
+            pollIntervalSeconds: pollIntervalSeconds,
+            pollBackgroundIntervalSeconds: pollBackgroundIntervalSeconds,
+            showApiEstimate: obj.showApiEstimate !== false,
+            showPerfHistory: obj.showPerfHistory !== false,
+            showWarnings: obj.showWarnings !== false,
+            showModelsButton: obj.showModelsButton !== false,
+            offlineBackoff: obj.offlineBackoff !== false,
+            showModelControls: obj.showModelControls !== false,
+            showBench: obj.showBench !== false,
+        };
+    }
+
+    function syncFeatureDraft() {
+        const s = readSettings();
+        featureDraft = {
+            showApiEstimate: s.showApiEstimate,
+            showPerfHistory: s.showPerfHistory,
+            showWarnings: s.showWarnings,
+            showModelsButton: s.showModelsButton,
+            offlineBackoff: s.offlineBackoff,
+            showModelControls: s.showModelControls,
+            showBench: s.showBench,
+        };
     }
 
     function syncEditors() {
@@ -458,11 +595,16 @@ module.exports = plugin.defineWindow((ctx) => {
         if (apiKeyEditor.Text() !== s.apiKey) apiKeyEditor.SetText(s.apiKey);
         if (envFileEditor.Text() !== s.envFile) envFileEditor.SetText(s.envFile);
         if (envKeyEditor.Text() !== s.envKey) envKeyEditor.SetText(s.envKey);
+        if (pollIntervalEditor.Text() !== String(s.pollIntervalSeconds)) pollIntervalEditor.SetText(String(s.pollIntervalSeconds));
+        if (pollBackgroundIntervalEditor.Text() !== String(s.pollBackgroundIntervalSeconds)) {
+            pollBackgroundIntervalEditor.SetText(String(s.pollBackgroundIntervalSeconds));
+        }
     }
 
     function openSettingsDialog() {
         if (disposed) return;
         syncEditors();
+        syncFeatureDraft();
         dialogChanged.Fire();
         try {
             Dialog.Open(SETTINGS_DIALOG_ID);
@@ -475,8 +617,21 @@ module.exports = plugin.defineWindow((ctx) => {
         const rawUrl = urlEditor.Text();
         const rawEnvKey = envKeyEditor.Text();
         const envFile = envFileEditor.Text().trim();
+        const pollIntervalRaw = pollIntervalEditor.Text();
+        const pollBackgroundIntervalRaw = pollBackgroundIntervalEditor.Text();
         const keyError = envFile !== "" ? envKeyError(rawEnvKey) : "";
-        if (serverUrlError(rawUrl) !== "" || keyError !== "") {
+        const pollIntervalErrorText = intervalError(pollIntervalRaw, MIN_POLL_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS);
+        const pollBackgroundIntervalErrorText = intervalError(
+            pollBackgroundIntervalRaw,
+            MIN_POLL_BACKGROUND_INTERVAL_SECONDS,
+            MAX_POLL_BACKGROUND_INTERVAL_SECONDS
+        );
+        if (
+            serverUrlError(rawUrl) !== "" ||
+            keyError !== "" ||
+            pollIntervalErrorText !== "" ||
+            pollBackgroundIntervalErrorText !== ""
+        ) {
             dialogChanged.Fire();
             return false;
         }
@@ -485,13 +640,41 @@ module.exports = plugin.defineWindow((ctx) => {
             apiKey: apiKeyEditor.Text().trim(),
             envFile: envFile,
             envKey: rawEnvKey.trim() !== "" ? rawEnvKey.trim() : "API_KEY",
+            pollIntervalSeconds: intervalSetting(
+                pollIntervalRaw,
+                DEFAULT_POLL_INTERVAL_SECONDS,
+                MIN_POLL_INTERVAL_SECONDS,
+                MAX_POLL_INTERVAL_SECONDS
+            ),
+            pollBackgroundIntervalSeconds: intervalSetting(
+                pollBackgroundIntervalRaw,
+                DEFAULT_POLL_BACKGROUND_INTERVAL_SECONDS,
+                MIN_POLL_BACKGROUND_INTERVAL_SECONDS,
+                MAX_POLL_BACKGROUND_INTERVAL_SECONDS
+            ),
+            showApiEstimate: !featureDraft || featureDraft.showApiEstimate !== false,
+            showPerfHistory: !featureDraft || featureDraft.showPerfHistory !== false,
+            showWarnings: !featureDraft || featureDraft.showWarnings !== false,
+            showModelsButton: !featureDraft || featureDraft.showModelsButton !== false,
+            offlineBackoff: !featureDraft || featureDraft.offlineBackoff !== false,
+            showModelControls: !featureDraft || featureDraft.showModelControls !== false,
+            showBench: !featureDraft || featureDraft.showBench !== false,
         };
         const previous = readSettings();
         const same =
             previous.url === next.url &&
             previous.apiKey === next.apiKey &&
             previous.envFile === next.envFile &&
-            previous.envKey === next.envKey;
+            previous.envKey === next.envKey &&
+            previous.pollIntervalSeconds === next.pollIntervalSeconds &&
+            previous.pollBackgroundIntervalSeconds === next.pollBackgroundIntervalSeconds &&
+            previous.showApiEstimate === next.showApiEstimate &&
+            previous.showPerfHistory === next.showPerfHistory &&
+            previous.showWarnings === next.showWarnings &&
+            previous.showModelsButton === next.showModelsButton &&
+            previous.offlineBackoff === next.offlineBackoff &&
+            previous.showModelControls === next.showModelControls &&
+            previous.showBench === next.showBench;
         try {
             Dialog.Close();
         } catch (err) {
@@ -505,7 +688,13 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         const endpoint = parseServerUrl(next.url);
         Toast.Success("Server settings saved", endpoint ? endpoint.host : next.url);
-        if (same) requestHealth();
+        // Store.Set with an identical value writes nothing and fires no
+        // Changed event, so refresh both timers explicitly in that case.
+        // A changed value is handled by the serverStore.Changed listener.
+        if (same) {
+            requestHealth();
+            scheduleTick();
+        }
         return true;
     }
 
@@ -561,6 +750,27 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch (err) {
             return { ok: false, status: 0, headers: {}, text: "", error: messageOf(err) };
         }
+    }
+
+    async function postJson(url, body, headers, timeoutSeconds) {
+        const request = { url: url, method: "POST", json: body, timeout: timeoutSeconds || 30 };
+        if (headers) request.headers = headers;
+        try {
+            const res = await Http.FetchAsync(request);
+            if (res && typeof res === "object") return res;
+            return { ok: false, status: 0, headers: {}, text: "", error: "no response" };
+        } catch (err) {
+            return { ok: false, status: 0, headers: {}, text: "", error: messageOf(err) };
+        }
+    }
+
+    function responseErrorMessage(res) {
+        const data = parseJsonBody(res);
+        if (isRecord(data) && isRecord(data.error) && textOf(data.error.message) !== "") return textOf(data.error.message);
+        if (isRecord(data) && textOf(data.message) !== "") return textOf(data.message);
+        if (typeof res.text === "string" && res.text.trim() !== "") return res.text.trim().slice(0, 200);
+        if (res.error) return res.error;
+        return "HTTP " + (res.status || 0);
     }
 
     function modelDetailSources(item) {
@@ -761,6 +971,10 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function applyStatusFields(result, data) {
         if (!isRecord(result) || !isRecord(data)) return;
+        if (textOf(data.model) !== "") result.runningModel = textOf(data.model);
+        let kvCapacity = finite(data.cache_max_tokens);
+        if (kvCapacity === null && isRecord(data.context)) kvCapacity = finite(data.context.max_positions);
+        if (kvCapacity !== null && kvCapacity > 0 && result.kvCapacity === undefined) result.kvCapacity = kvCapacity;
         let uptime = finite(data.uptime_s);
         if (uptime === null) uptime = finite(data.uptime);
         if (uptime !== null) result.uptimeSeconds = uptime;
@@ -846,7 +1060,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const generated = finite(live.generated);
         const elapsed = finite(live.elapsed_s);
         const phase = textOf(live.phase);
-        const promptTokS = finite(live.prompt_tok_s) !== null ? finite(live.prompt_tok_s) : finite(live.prefill_tok_s);
+        const promptTokS = finite(live.prompt_tok_s) !== null ? finite(live.prompt_tok_s) : finite(live.prefill_tok_s) !== null ? finite(live.prefill_tok_s) : finite(live.prefill_tok_s_mean);
         const generationTokS = finite(live.generation_tok_s) !== null ? finite(live.generation_tok_s) : finite(live.decode_tok_s);
         if (tokS !== null) result.liveTokS = tokS;
         if (promptTokS !== null) result.livePromptTokS = promptTokS;
@@ -892,6 +1106,38 @@ module.exports = plugin.defineWindow((ctx) => {
             const decode = isRecord(best.decode) ? finite(best.decode.tok_s) : finite(best.decode);
             const prefill = isRecord(best.prefill) ? finite(best.prefill.tok_s) : finite(best.prefill);
             if (decode !== null || prefill !== null) result.best = { decode: decode, prefill: prefill };
+        }
+        // Basalt /metrics engine block: the loaded model, quant, KV type and
+        // slot count the server UI shows.
+        const engine = isRecord(data.engine) ? data.engine : null;
+        if (engine) {
+            if (textOf(engine.model) !== "") result.runningModel = textOf(engine.model);
+            if (textOf(engine.quant) !== "") result.quant = textOf(engine.quant);
+            if (textOf(engine.kv) !== "") result.kvType = textOf(engine.kv);
+            const batchSlots = finite(engine.batch_slots);
+            if (batchSlots !== null && batchSlots > 0) result.batchSlots = batchSlots;
+        }
+        // Basalt /metrics hardware block as a fallback when /v1/status has no
+        // machine section: GPU util/temp/power/VRAM and host RAM.
+        if (!isRecord(result.gpu) && isRecord(data.hardware) && Array.isArray(data.hardware.gpus) && data.hardware.gpus.length > 0) {
+            const g = data.hardware.gpus[0];
+            const staticGpu = isRecord(data.hardware_static) && Array.isArray(data.hardware_static.gpus) && data.hardware_static.gpus.length > 0
+                ? data.hardware_static.gpus[0] : null;
+            const usedMib = finite(g.mem_used) !== null ? finite(g.mem_used) / 1048576 : null;
+            const totalMib = finite(g.mem_total) !== null ? finite(g.mem_total) / 1048576 : null;
+            result.gpu = {
+                name: staticGpu ? textOf(staticGpu.name) : "",
+                utilPct: finite(g.util),
+                tempC: finite(g.temp),
+                powerW: finite(g.power),
+                usedMib: usedMib,
+                totalMib: totalMib,
+            };
+        }
+        if (!isRecord(result.ram) && isRecord(data.hardware)) {
+            const usedGib = finite(data.hardware.ram_used) !== null ? finite(data.hardware.ram_used) / 1073741824 : null;
+            const totalGib = finite(data.hardware.ram_total) !== null ? finite(data.hardware.ram_total) / 1073741824 : null;
+            if (usedGib !== null || totalGib !== null) result.ram = { usedGib: usedGib, totalGib: totalGib };
         }
     }
 
@@ -1081,7 +1327,8 @@ module.exports = plugin.defineWindow((ctx) => {
         const result = interpretModels(modelsRes);
         if (typeof onBaseline === "function") onBaseline(result);
         // The authenticated model list remains the authoritative server status.
-        // Optional endpoints only add details after that probe has succeeded.
+        // Optional endpoints only add details after that probe has succeeded,
+        // and are fetched in parallel with each other.
         if (!result || result.state !== "online") return result;
         try {
             const responses = await Promise.all([
@@ -1110,8 +1357,244 @@ module.exports = plugin.defineWindow((ctx) => {
         return result;
     }
 
+    // ---- Basalt bench fixtures -------------------------------------------------
+    // Ported from Basalt's web bench (serve/web/bench.js): four fixtures in a
+    // fixed order (the drafter's proposal width carries state across requests,
+    // so reordering or running a single fixture is not comparable). Each
+    // fixture is an ordinary /v1/chat/completions call; scoring reads the
+    // server's `timings` when present, else usage over the wall clock.
+    const BENCH_ORDER = ["conv", "struct", "prose", "prefill"];
+    const BENCH_PROMPTS = {
+        conv: "Explain how a B-tree differs from an LSM tree, with a worked example of each. About 600 words.",
+        struct:
+            'Output a JSON array of 200 objects, no prose, no fence. Keys in order: "id" (1..200), "name" ("item_"+id), "category" (cycle alpha,beta,gamma,delta), "value" (id*7), "active" (true if id even), "tags" (["t1","t2"]). Start with [ end with ].',
+        prose: "Write an essay on the Odyssey.",
+    };
+    const BENCH_PARAMS = { conv: [1200, 0.6], struct: [8192, 0], prose: [1200, 0.6] };
+    const BENCH_FILLER_CHARS = 32700;
+
+    function benchPayload(id, model) {
+        return {
+            model: model,
+            messages: [{ role: "user", content: BENCH_PROMPTS[id] }],
+            max_tokens: BENCH_PARAMS[id][0],
+            temperature: BENCH_PARAMS[id][1],
+            chat_template_kwargs: { enable_thinking: false },
+        };
+    }
+
+    function benchFiller(chars) {
+        const size = chars || BENCH_FILLER_CHARS;
+        let a = 20260910;
+        const rnd = () => {
+            a |= 0;
+            a = (a + 0x6d2b79f5) | 0;
+            let t = Math.imul(a ^ (a >>> 15), 1 | a);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+        const pick = (l) => l[Math.floor(rnd() * l.length)];
+        const syl = ["ba", "ko", "ne", "tri", "su", "mx", "dh", "ra", "qu", "li", "vo", "ze", "pro", "net", "sync", "dat", "mon", "gw", "ssl", "rpc", "ftp", "smt", "ldap", "ntp", "x11"];
+        const words = ["service", "gateway", "remote", "control", "protocol", "server", "agent", "daemon", "transfer", "session", "monitor", "relay", "name", "mail", "port", "bridge", "access", "message", "registry", "channel"];
+        let out = "";
+        while (out.length < size) {
+            let name = "";
+            for (let i = 0, n = 3 + Math.floor(rnd() * 3); i < n; i += 1) name += pick(syl);
+            const port = 1 + Math.floor(rnd() * 65535);
+            const proto = rnd() < 0.5 ? "tcp" : "udp";
+            out += name + "\t\t" + port + "/" + proto + "\t\t# " + pick(words) + (rnd() < 0.5 ? " " + pick(words) : "") + "\n";
+        }
+        return out.slice(0, size);
+    }
+
+    function benchPrefillPayload(model, nonce) {
+        return {
+            model: model,
+            messages: [
+                {
+                    role: "user",
+                    content: "Document " + nonce + ":\n" + benchFiller() + "\n\nIn one sentence, what is this document?",
+                },
+            ],
+            max_tokens: 32,
+            temperature: 0,
+            chat_template_kwargs: { enable_thinking: false },
+        };
+    }
+
+    function benchBody(id, model, nonce) {
+        return id === "prefill" ? benchPrefillPayload(model, nonce) : benchPayload(id, model);
+    }
+
+    function benchSpec(n, draftN, accepted) {
+        if (!(draftN > 0) || !(n > accepted)) return null;
+        return { acc: (100 * accepted) / draftN, len: n / (n - accepted) };
+    }
+
+    function benchTimings(resp, wallMs) {
+        const t = (resp && resp.timings) || {};
+        const u = (resp && resp.usage) || {};
+        const ok = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
+        const s = wallMs / 1000;
+        let est = false;
+        const take = (v, fb) => {
+            if (ok(v)) return v;
+            est = true;
+            return fb;
+        };
+        const n = ok(t.predicted_n) ? t.predicted_n : ok(u.completion_tokens) ? u.completion_tokens : 0;
+        const promptN = ok(t.prompt_n) ? t.prompt_n : ok(u.prompt_tokens) ? u.prompt_tokens : 0;
+        if (!n && !promptN) return null;
+        const tps = take(t.predicted_per_second, n && s > 0 ? n / s : 0);
+        const promptTps = take(t.prompt_per_second, promptN && s > 0 ? promptN / s : 0);
+        const dn = ok(t.draft_n) ? t.draft_n : 0;
+        const da = typeof t.draft_n_accepted === "number" ? t.draft_n_accepted : 0;
+        return { n, tps, promptN, promptTps, draftN: dn, accepted: da, spec: benchSpec(n, dn, da), est: est || !resp.timings };
+    }
+
+    function benchRow(id, T) {
+        return id === "prefill"
+            ? { tps: T.promptTps, n: T.promptN, est: T.est }
+            : { tps: T.tps, n: T.n, acc: T.spec ? T.spec.acc : null, len: T.spec ? T.spec.len : null, est: T.est };
+    }
+
+    function benchHistory() {
+        try {
+            const raw = benchStore.Get();
+            return isRecord(raw) && Array.isArray(raw.runs) ? raw.runs : [];
+        } catch (err) {
+            return [];
+        }
+    }
+
+    function benchDeltaPct(current, previous) {
+        if (finite(current) === null || finite(previous) === null || finite(previous) <= 0) return null;
+        return ((finite(current) - finite(previous)) / finite(previous)) * 100;
+    }
+
+    function benchSummary(run) {
+        if (!isRecord(run) || !isRecord(run.rows)) return "";
+        const parts = [];
+        for (const id of BENCH_ORDER) {
+            const row = run.rows[id];
+            if (isRecord(row) && finite(row.tps) !== null) parts.push(id + " " + trimNumber(finite(row.tps)) + " tok/s");
+        }
+        return parts.join(" · ");
+    }
+
+    // ---- Model load / unload ---------------------------------------------------
+
+    async function controlModel(modelId, action) {
+        if (disposed || loadState || !modelId) return;
+        const settings = readSettings();
+        const endpoint = parseServerUrl(settings.url);
+        if (!endpoint) {
+            Toast.Error("Mission Control", "Server URL is not valid");
+            return;
+        }
+        const resolved = await resolveApiKey(settings);
+        if (resolved.error !== "") {
+            Toast.Error("Mission Control", resolved.error);
+            return;
+        }
+        loadState = { id: modelId, action: action };
+        changed.Fire();
+        try {
+            const res = await postJson(action === "unload" ? endpoint.unloadUrl : endpoint.loadUrl, { model: modelId }, resolved.value !== "" ? { Authorization: "Bearer " + resolved.value } : null, LOAD_TIMEOUT_SECONDS);
+            if (!res.ok) {
+                Toast.Error("Mission Control", (action === "unload" ? "Unload" : "Load") + " failed for " + modelId + ": " + responseErrorMessage(res));
+            } else {
+                Toast.Success("Mission Control", modelId + (action === "unload" ? " unloaded" : " loaded"));
+                requestHealth();
+            }
+        } catch (err) {
+            Toast.Error("Mission Control", messageOf(err));
+        } finally {
+            loadState = null;
+            changed.Fire();
+        }
+    }
+
+    async function runBench(modelId) {
+        if (disposed || (benchState && benchState.active)) return;
+        const id = textOf(modelId);
+        if (id === "") return;
+        const settings = readSettings();
+        const endpoint = parseServerUrl(settings.url);
+        if (!endpoint) {
+            Toast.Error("Mission Control", "Server URL is not valid");
+            return;
+        }
+        const resolved = await resolveApiKey(settings);
+        if (resolved.error !== "") {
+            Toast.Error("Mission Control", resolved.error);
+            return;
+        }
+        const headers = resolved.value !== "" ? { Authorization: "Bearer " + resolved.value } : null;
+        const rows = {};
+        for (const fixture of BENCH_ORDER) rows[fixture] = { state: "pending" };
+        benchState = { active: true, model: id, rows: rows, msg: "", result: null, previous: null };
+        benchChanged.Fire();
+        const nonce = System.Now();
+        for (const fixture of BENCH_ORDER) {
+            benchState.rows[fixture] = { state: "running" };
+            benchChanged.Fire();
+            try {
+                const started = System.Now();
+                const res = await postJson(endpoint.chatUrl, benchBody(fixture, id, nonce), headers, BENCH_TIMEOUT_SECONDS);
+                if (!res.ok) throw new Error(responseErrorMessage(res));
+                const data = parseJsonBody(res);
+                const timings = benchTimings(data, System.Now() - started);
+                if (!timings) throw new Error("empty response");
+                benchState.rows[fixture] = { state: "done", r: benchRow(fixture, timings) };
+            } catch (err) {
+                benchState.active = false;
+                benchState.msg = messageOf(err);
+                benchState.rows = {};
+                for (const fixtureId of BENCH_ORDER) benchState.rows[fixtureId] = { state: "pending" };
+                benchChanged.Fire();
+                return;
+            }
+        }
+        const results = {};
+        for (const fixture of BENCH_ORDER) results[fixture] = benchState.rows[fixture].r;
+        const run = {
+            at: System.Now(),
+            model: id,
+            gpu: isRecord(health) && isRecord(health.gpu) ? textOf(health.gpu.name) : "",
+            rows: results,
+        };
+        const previous = benchHistory().filter((r) => isRecord(r) && r.model === id)[0] || null;
+        try {
+            benchStore.Set({ runs: [run].concat(benchHistory()).slice(0, BENCH_HISTORY_MAX) });
+        } catch (err) {
+            // History is best-effort; the run still shows.
+        }
+        benchState = { active: false, model: id, rows: benchState.rows, msg: "", result: run, previous: previous };
+        benchChanged.Fire();
+    }
+
     function registerUnreachable() {
         setHealth({ state: "offline" });
+    }
+
+    // Toast once when a warning first appears, not on every poll.
+    function checkWarnings(result) {
+        if (!readSettings().showWarnings) {
+            activeWarningIds = new Set();
+            return;
+        }
+        const warnings = healthWarnings(result);
+        const nextIds = new Set(warnings.map((w) => w.id));
+        for (const warning of warnings) {
+            if (activeWarningIds.has(warning.id)) continue;
+            const message = "Server warning: " + warning.text;
+            try {
+                if (typeof Toast.Warning === "function") Toast.Warning("Mission Control", message);
+                else if (typeof Toast.Info === "function") Toast.Info("Mission Control", message);
+            } catch (err) { /* toast is best-effort */ }
+        }
+        activeWarningIds = nextIds;
     }
 
     function clearHealthDeadline() {
@@ -1121,13 +1604,36 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
+    function effectivePollSeconds() {
+        // Back off while the server is unreachable so a dead Basalt is not
+        // hammered at the live interval; reset on the first success.
+        if (!readSettings().offlineBackoff || offlineStreak <= 0) return pollSeconds();
+        return Math.min(OFFLINE_BACKOFF_MAX_SECONDS, pollSeconds() * Math.pow(2, Math.min(offlineStreak, 4)));
+    }
+
     function scheduleHealth() {
         if (disposed) return;
         if (healthTimer) {
             healthTimer.cancel();
             healthTimer = null;
         }
-        healthTimer = task.delay(pollSeconds(), () => {
+        healthTimer = task.delay(effectivePollSeconds(), () => {
+            healthTimer = null;
+            task.spawn(pollHealth);
+        });
+    }
+
+    function scheduleNextHealthFrom(startedAt) {
+        // Measure the interval from the start of the probe, not from when it
+        // finishes, so a 2s request does not turn a 2s setting into 4s.
+        if (disposed) return;
+        if (healthTimer) {
+            healthTimer.cancel();
+            healthTimer = null;
+        }
+        const elapsed = Math.max(0, (System.Now() - startedAt) / 1000);
+        const delaySeconds = Math.max(0.25, effectivePollSeconds() - elapsed);
+        healthTimer = task.delay(delaySeconds, () => {
             healthTimer = null;
             task.spawn(pollHealth);
         });
@@ -1135,11 +1641,18 @@ module.exports = plugin.defineWindow((ctx) => {
 
     async function pollHealth(force) {
         if (disposed) return;
-        if (healthInFlight && force !== true) return;
+        if (healthInFlight && force !== true) {
+            // A timer fired while a probe is still running. Keep the cadence
+            // alive instead of dropping the next update entirely.
+            scheduleHealth();
+            return;
+        }
+        const startedAt = System.Now();
         healthInFlight = true;
         healthAttempt += 1;
         const attempt = healthAttempt;
         let baselineResult = null;
+        scheduleNextHealthFrom(startedAt);
         clearHealthDeadline();
         healthDeadline = task.delay(SERVER_DEADLINE_SECONDS, () => {
             healthDeadline = null;
@@ -1152,6 +1665,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 // the telemetry-less baseline over an existing online panel.
                 if (!isOnlineHealth()) setHealth(baselineResult);
             } else {
+                offlineStreak += 1;
                 registerUnreachable();
             }
             scheduleHealth();
@@ -1193,9 +1707,23 @@ module.exports = plugin.defineWindow((ctx) => {
         healthInFlight = false;
         lastCheckedAt = System.Now();
         if (!result || typeof result !== "object") result = { state: "offline" };
-        if (result.state === "offline") registerUnreachable();
-        else setHealth(result);
-        scheduleHealth();
+        if (result.state === "offline") {
+            offlineStreak += 1;
+            activeWarningIds = new Set();
+            registerUnreachable();
+        } else {
+            offlineStreak = 0;
+            setHealth(result);
+            if (result.state === "online") {
+                recordPerfSample(result);
+                checkWarnings(result);
+            } else {
+                activeWarningIds = new Set();
+            }
+        }
+        // The next probe was already scheduled from startedAt above; do not
+        // re-arm here or the configured interval would restart after every
+        // request instead of counting from the probe start.
     }
 
     function requestHealth() {
@@ -1238,19 +1766,29 @@ module.exports = plugin.defineWindow((ctx) => {
     envKeyEditor.Changed.Connect(() => {
         if (!disposed) dialogChanged.Fire();
     });
+    pollIntervalEditor.Changed.Connect(() => {
+        if (!disposed) dialogChanged.Fire();
+    });
+    pollBackgroundIntervalEditor.Changed.Connect(() => {
+        if (!disposed) dialogChanged.Fire();
+    });
     urlEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
     apiKeyEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
     envFileEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
     envKeyEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
+    pollIntervalEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
+    pollBackgroundIntervalEditor.Submitted.Connect(() => trySaveSettingsFromEditor());
 
     serverStore.Changed.Connect(() => {
         if (disposed) return;
+        offlineStreak = 0;
         healthAttempt += 1;
         healthInFlight = false;
         clearHealthDeadline();
         health = { key: "checking", state: "checking" };
         changed.Fire();
         requestHealth();
+        scheduleTick();
     });
 
     Composer.PickerChanged.Connect(() => {
@@ -1275,6 +1813,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (kind === "draft" || kind === "home" || kind === "session") {
             tick.Fire();
             requestHealth();
+            scheduleTick();
         }
         changed.Fire();
     });
@@ -1302,9 +1841,8 @@ module.exports = plugin.defineWindow((ctx) => {
     function modelTelemetryParts(h) {
         const parts = [];
         let contextShown = false;
-        if (typeof h.modelCount === "number" && h.modelCount > 0) {
-            parts.push(String(h.modelCount) + " " + (h.modelCount === 1 ? "model" : "models"));
-        }
+        // The model count already appears as the tile's sub line, so the
+        // detail line carries only the loaded model's shape.
         const loadedNames =
             Array.isArray(h.loadedNames) && h.loadedNames.length > 0
                 ? h.loadedNames
@@ -1338,6 +1876,92 @@ module.exports = plugin.defineWindow((ctx) => {
             parts.push(compactTokens(finite(h.healthContext)) + " ctx");
         }
         return parts;
+    }
+
+    // Four threshold warnings, computed from fields the probe already parses.
+    function healthWarnings(h) {
+        if (!isRecord(h) || h.state !== "online") return [];
+        const warnings = [];
+        const gpu = isRecord(h.gpu) ? h.gpu : null;
+        const tempC = gpu ? finite(gpu.tempC) : null;
+        if (tempC !== null && tempC >= 85) warnings.push({ id: "gpu-temp", text: "GPU " + trimNumber(tempC) + "°C" });
+        const usedMib = gpu ? finite(gpu.usedMib) : null;
+        const totalMib = gpu ? finite(gpu.totalMib) : null;
+        if (usedMib !== null && totalMib !== null && totalMib > 0 && usedMib / totalMib >= 0.95) {
+            warnings.push({ id: "vram", text: "VRAM " + Math.round((usedMib / totalMib) * 100) + "% full" });
+        }
+        const kvUsed = finite(h.kvUsed);
+        const kvCapacity = finite(h.kvCapacity);
+        if (kvUsed !== null && kvCapacity !== null && kvCapacity > 0 && kvUsed / kvCapacity >= 0.9) {
+            warnings.push({ id: "kv", text: "KV " + Math.round((kvUsed / kvCapacity) * 100) + "% full" });
+        }
+        const queued = finite(h.concurrencyQueued) !== null ? finite(h.concurrencyQueued) : finite(h.slotsQueued);
+        if (queued !== null && queued >= 4) warnings.push({ id: "queue", text: queued + " queued" });
+        return warnings;
+    }
+
+    function recordPerfSample(result) {
+        if (!isRecord(result) || result.state !== "online") return;
+        const lastTimings = isRecord(result.lastTimings) ? result.lastTimings : null;
+        const totals = isRecord(result.totals) ? result.totals : null;
+        const sample = {
+            at: System.Now(),
+            gen: finite(result.liveTokS) !== null ? finite(result.liveTokS) : finite(result.liveGenerationTokS),
+            prefill: finite(result.livePromptTokS),
+            read: lastTimings ? finite(lastTimings.promptPerSecond) : null,
+            genLast: lastTimings ? finite(lastTimings.predictedPerSecond) : null,
+            requests: totals ? finite(totals.requests) : finite(result.activityRequests),
+            prompt: totals ? finite(totals.prompt) : null,
+            reused: totals ? finite(totals.reused) : null,
+            written: totals ? finite(totals.written) : null,
+            kvUsed: finite(result.kvUsed),
+            kvCapacity: finite(result.kvCapacity),
+        };
+        const last = perfHistory.length > 0 ? perfHistory[perfHistory.length - 1] : null;
+        if (
+            last &&
+            last.gen === sample.gen &&
+            last.prefill === sample.prefill &&
+            last.requests === sample.requests &&
+            last.prompt === sample.prompt &&
+            last.reused === sample.reused &&
+            last.written === sample.written &&
+            last.kvUsed === sample.kvUsed
+        ) {
+            return;
+        }
+        perfHistory.push(sample);
+        while (perfHistory.length > PERF_HISTORY_MAX) perfHistory.shift();
+    }
+
+    function historyLine() {
+        if (perfHistory.length < 2) return "";
+        const last = perfHistory[perfHistory.length - 1];
+        const parts = ["History " + perfHistory.length + " samples"];
+        if (last.prefill !== null && last.prefill > 0) parts.push("prefill " + trimNumber(last.prefill) + " tok/s");
+        else if (last.read !== null && last.read > 0) parts.push("last read " + trimNumber(last.read) + " tok/s");
+        if (last.gen !== null && last.gen > 0) parts.push("gen " + trimNumber(last.gen) + " tok/s");
+        else if (last.genLast !== null && last.genLast > 0) parts.push("last gen " + trimNumber(last.genLast) + " tok/s");
+        // Lifetime token totals already show on the activity line; the
+        // history line is only about recent rates.
+        return parts.join(" · ");
+    }
+
+    function perfHistoryBars() {
+        const samples = perfHistory.slice(-12).filter((s) => s.gen !== null && s.gen > 0);
+        if (samples.length < 2) return [];
+        const max = Math.max.apply(null, samples.map((s) => s.gen));
+        return samples.map((s, i) => {
+            const last = i === samples.length - 1;
+            return ui.box(
+                merge(BAR_STYLE, {
+                    key: "opencode-mission-control-perf-bar-" + i,
+                    h: Math.max(3, Math.round((s.gen / Math.max(1, max)) * BAR_MAX_HEIGHT)),
+                    opacity: last ? 1 : 0.45,
+                    help: "gen " + trimNumber(s.gen) + " tok/s",
+                })
+            );
+        });
     }
 
     function healthPresentationBase(h, endpoint) {
@@ -1380,7 +2004,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 dot: "status-success",
                 quiet: false,
                 sub: summary !== "" ? summary : host !== "" ? host : "API reachable",
-                detail: baseDetail([modelDetail()]),
+                // Host + loaded shape only; the "checked" time is noise on a
+                // tile that polls every few seconds.
+                detail: [host, modelDetail()].filter((part) => part !== "").join(" · "),
                 help: help,
                 progress: null,
             };
@@ -1483,6 +2109,9 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!out || typeof out !== "object" || !isRecord(h) || h.state !== "online") return out;
 
         const activityParts = [];
+        // Facts that stay available in the tile tooltip but would clutter
+        // the visible lines (slots and KV already show in the detail line).
+        const hiddenHelp = [];
         const liveState = textOf(h.liveState).toLowerCase();
         if (liveState === "idle") {
             activityParts.push("Idle");
@@ -1506,7 +2135,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const running = finite(h.concurrencyRunning);
         const serving = finite(h.concurrencyServing);
         if (running !== null && running > 0) activityParts.push(trimNumber(running) + " running");
-        else if (serving !== null && serving > 0) activityParts.push(trimNumber(serving) + " serving");
+        if (serving !== null && serving > 0) hiddenHelp.push(trimNumber(serving) + " serving");
         const queued =
             finite(h.concurrencyQueued) !== null
                 ? finite(h.concurrencyQueued)
@@ -1515,20 +2144,18 @@ module.exports = plugin.defineWindow((ctx) => {
         const slotsTotal = finite(h.slotsTotal);
         const slotsActive = finite(h.slotsActive);
         if (slotsTotal !== null && slotsTotal > 0) {
-            activityParts.push(
-                (slotsActive !== null ? trimNumber(slotsActive) + "/" : "") +
-                    trimNumber(slotsTotal) +
-                    " slots"
+            hiddenHelp.push(
+                (slotsActive !== null ? trimNumber(slotsActive) + "/" : "") + trimNumber(slotsTotal) + " slots"
             );
         }
         const kvUsed = finite(h.kvUsed);
         const kvCapacity = finite(h.kvCapacity);
-        if (kvUsed !== null && (kvUsed > 0 || (kvCapacity !== null && kvCapacity > 0))) {
+        if (kvUsed !== null && kvUsed > 0) {
             activityParts.push(
-                "KV " +
-                    (kvUsed > 0 ? compactTokens(kvUsed) : "0") +
-                    (kvCapacity !== null && kvCapacity > 0 ? "/" + compactTokens(kvCapacity) : "")
+                "KV " + compactTokens(kvUsed) + (kvCapacity !== null && kvCapacity > 0 ? "/" + compactTokens(kvCapacity) : "")
             );
+        } else if (kvCapacity !== null && kvCapacity > 0) {
+            hiddenHelp.push("KV 0/" + compactTokens(kvCapacity));
         }
         if (isRecord(h.totals)) {
             const requests = finite(h.totals.requests);
@@ -1540,7 +2167,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (prompt !== null && prompt > 0 && reused !== null && reused > 0) {
                 activityParts.push(Math.round((reused / prompt) * 100) + "% cache");
             }
-            if (written !== null && written > 0) activityParts.push(compactTokens(written) + " written");
+            if (written !== null && written > 0) hiddenHelp.push(compactTokens(written) + " written");
         } else {
             const requests = finite(h.activityRequests);
             if (requests !== null && requests > 0) activityParts.push(fmtNumber(requests) + " reqs");
@@ -1599,42 +2226,81 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         }
         if (textOf(h.engineVersion) !== "") extraHelp.push("engine " + h.engineVersion);
-        if (extraHelp.length > 0 && typeof out.help === "string" && out.help !== "") {
+        if (textOf(h.quant) !== "" || textOf(h.kvType) !== "") {
+            extraHelp.push([textOf(h.quant), textOf(h.kvType) !== "" ? "KV " + textOf(h.kvType) : ""].filter((part) => part !== "").join(" · "));
+        }
+        function appendHelp(parts) {
+            if (!parts || parts.length === 0 || typeof out.help !== "string" || out.help === "") return;
             const marker = " · click to re-check";
             const at = out.help.indexOf(marker);
-            const extra = " · " + extraHelp.join(" · ");
+            const extra = " · " + parts.join(" · ");
             out.help = at >= 0 ? out.help.slice(0, at) + extra + out.help.slice(at) : out.help + extra;
         }
+        appendHelp(extraHelp);
 
+        // Visible hardware is just the GPU at a glance: name, temperature,
+        // VRAM. Uptime, utilisation, power and host RAM live in the tooltip.
         const hardwareParts = [];
-        const uptime = fmtDuration(h.uptimeSeconds);
-        if (uptime !== "") hardwareParts.push("up " + uptime);
         if (isRecord(h.gpu)) {
             const gpu = h.gpu;
             const parts = [];
             if (textOf(gpu.name) !== "") parts.push(gpu.name);
-            if (finite(gpu.utilPct) !== null) parts.push(trimNumber(finite(gpu.utilPct)) + "%");
             if (finite(gpu.tempC) !== null) parts.push(trimNumber(finite(gpu.tempC)) + "°C");
-            if (finite(gpu.powerW) !== null) parts.push(trimNumber(finite(gpu.powerW)) + "W");
             if (finite(gpu.usedMib) !== null && finite(gpu.totalMib) !== null) {
                 parts.push(fmtGb(finite(gpu.usedMib)) + "/" + fmtGb(finite(gpu.totalMib)) + " VRAM");
             }
             if (parts.length > 0) hardwareParts.push(parts.join(" · "));
+            if (finite(gpu.utilPct) !== null) hiddenHelp.push(trimNumber(finite(gpu.utilPct)) + "% GPU");
+            if (finite(gpu.powerW) !== null) hiddenHelp.push(trimNumber(finite(gpu.powerW)) + "W");
         }
+        const uptime = fmtDuration(h.uptimeSeconds);
+        if (uptime !== "") hiddenHelp.push("up " + uptime);
         if (isRecord(h.ram)) {
             const used = finite(h.ram.usedGib);
             const total = finite(h.ram.totalGib);
             if (used !== null || total !== null) {
-                hardwareParts.push(
-                    "RAM " +
-                        (used !== null ? trimNumber(used) : "?") +
-                        "/" +
-                        (total !== null ? trimNumber(total) : "?") +
-                        " GiB"
+                hiddenHelp.push(
+                    "RAM " + (used !== null ? trimNumber(used) : "?") + "/" + (total !== null ? trimNumber(total) : "?") + " GiB"
                 );
             }
         }
         if (hardwareParts.length > 0) out.hardware = hardwareParts.join(" · ");
+        appendHelp(hiddenHelp);
+
+        // Visible performance line: which model is running, live generation
+        // and prefill rates, last-request rates when idle, and best rates.
+        const perfParts = [];
+        const runningModel = textOf(h.runningModel) || textOf(h.healthModel);
+        if (runningModel !== "") perfParts.push(runningModel);
+        const liveGen = finite(h.liveTokS) !== null && finite(h.liveTokS) > 0
+            ? finite(h.liveTokS)
+            : finite(h.liveGenerationTokS);
+        if (liveGen !== null && liveGen > 0) perfParts.push(trimNumber(liveGen) + " tok/s gen");
+        const livePrefill = finite(h.livePromptTokS);
+        if (livePrefill !== null && livePrefill > 0) perfParts.push(trimNumber(livePrefill) + " tok/s prefill");
+        if (perfParts.length <= 1 && isRecord(h.lastTimings)) {
+            const readRate = finite(h.lastTimings.promptPerSecond);
+            const genRate = finite(h.lastTimings.predictedPerSecond);
+            if ((readRate !== null && readRate > 0) || (genRate !== null && genRate > 0)) {
+                const lastParts = [];
+                if (readRate !== null && readRate > 0) lastParts.push(trimNumber(readRate) + " tok/s read");
+                if (genRate !== null && genRate > 0) lastParts.push(trimNumber(genRate) + " tok/s gen");
+                perfParts.push("last: " + lastParts.join(" · "));
+            }
+        }
+        // Best rates and quant/KV format stay in the tooltip (extraHelp);
+        // the visible line is just which model and its current/last rates.
+        if (perfParts.length >= 2) out.perf = perfParts.join(" · ");
+
+        const featureSettings = readSettings();
+        if (featureSettings.showWarnings) {
+            const warnings = healthWarnings(h);
+            if (warnings.length > 0) out.warnings = warnings.map((w) => w.text).join(" · ");
+        }
+        if (featureSettings.showPerfHistory) {
+            const hist = historyLine();
+            if (hist !== "") out.history = hist;
+        }
 
         if (out.label === "Online" && liveState === "generating") {
             const tokS = finite(h.liveTokS);
@@ -1766,8 +2432,43 @@ module.exports = plugin.defineWindow((ctx) => {
         ];
         if (h.detail) children.push(ui.text(h.detail, DETAIL_STYLE));
         if (h.activity) children.push(ui.text(h.activity, DETAIL_STYLE));
+        if (h.perf) children.push(ui.text(h.perf, DETAIL_STYLE));
+        if (h.history) children.push(ui.text(h.history, DETAIL_STYLE));
+        if (readSettings().showPerfHistory) {
+            const bars = perfHistoryBars();
+            if (bars.length > 0) children.push(ui.row(BARS_STYLE, bars));
+        }
+        if (h.warnings) children.push(ui.text("⚠ " + h.warnings, merge(DETAIL_STYLE, { color: "status-warning" })));
         if (h.hardware) children.push(ui.text(h.hardware, DETAIL_STYLE));
-        return ui.col(tileProps("mission-control-router", true, onPress, h.help), children);
+        const tileActions = [];
+        if (readSettings().showModelsButton) {
+            tileActions.push(
+                ui.button({
+                    key: "opencode-mission-control-models",
+                    text: "All models…",
+                    variant: "neutral",
+                    size: "small",
+                    grow: 1,
+                    shrink: true,
+                    onPress: view.Handler(() => openModelsDialog()),
+                })
+            );
+        }
+        if (readSettings().showBench) {
+            tileActions.push(
+                ui.button({
+                    key: "opencode-mission-control-bench",
+                    text: "Benchmark…",
+                    variant: "neutral",
+                    size: "small",
+                    grow: 1,
+                    shrink: true,
+                    onPress: view.Handler(() => openBenchDialog()),
+                })
+            );
+        }
+        if (tileActions.length > 0) children.push(ui.row({ w: "full", gap: 8 }, tileActions));
+        return ui.col(tileProps("opencode-mission-control-router", true, onPress, h.help), children);
     }
 
     // Aggregates recorded usage for one provider/model across all variants.
@@ -1804,7 +2505,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (variant !== "") {
                 badges.push(
                     ui.badge({
-                        key: "mission-control-variant",
+                        key: "opencode-mission-control-variant",
                         text: variant,
                         variant: "neutral",
                         highContrast: true,
@@ -1848,6 +2549,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (cacheDenom > 0 && usage.cacheRead > 0) {
                     detailParts.push(Math.round((usage.cacheRead / cacheDenom) * 100) + "% cache");
                 }
+                if (readSettings().showApiEstimate) {
+                    const estimate = apiEstimateText(modelId, usage);
+                    if (estimate !== "") detailParts.push(estimate);
+                }
             } else {
                 if (providerId !== "" || modelId !== "") {
                     detailParts.push(providerId !== "" && modelId !== "" ? providerId + "/" + modelId : providerId || modelId);
@@ -1871,7 +2576,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             detail = detailParts.join(" · ");
         }
-        return ui.col(tileProps("mission-control-model", false, null, help), [
+        return ui.col(tileProps("opencode-mission-control-model", false, null, help), [
             tileHeader("MODEL", badges),
             ui.text(main, mainStyle),
             ui.text(sub, SUB_STYLE),
@@ -1881,7 +2586,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function workspaceTile(view, dir, vcsRes, statusRes) {
         if (dir === "") {
-            return ui.col(tileProps("mission-control-workspace", false, null, "No workspace folder is selected"), [
+            return ui.col(tileProps("opencode-mission-control-workspace", false, null, "No workspace folder is selected"), [
                 tileHeader("WORKSPACE", []),
                 ui.text("No workspace", MAIN_QUIET_STYLE),
                 ui.text("No folder selected", SUB_STYLE),
@@ -1970,7 +2675,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (defaultBranch !== "" && defaultBranch !== branch) detailParts.push("default " + defaultBranch);
         const detail = detailParts.join(" · ");
 
-        return ui.col(tileProps("mission-control-workspace", true, onPress, help), [
+        return ui.col(tileProps("opencode-mission-control-workspace", true, onPress, help), [
             tileHeader("WORKSPACE", []),
             ui.text(name !== "" ? name : dir, MAIN_STYLE),
             ui.text(sub, SUB_STYLE),
@@ -2037,7 +2742,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 bars.push(
                     ui.box(
                         merge(BAR_STYLE, {
-                            key: "mission-control-bar-" + day.key,
+                            key: "opencode-mission-control-bar-" + day.key,
                             h: h,
                             opacity: isToday ? 1 : 0.4,
                             help: tip,
@@ -2050,7 +2755,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 const dayNum = todayNum - (WEEK_DAYS - 1 - i);
                 bars.push(
                     ui.box({
-                        key: "mission-control-bar-" + dayKey(dayNum),
+                        key: "opencode-mission-control-bar-" + dayKey(dayNum),
                         grow: 1,
                         minW: 3,
                         h: 2,
@@ -2067,7 +2772,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (streakValue !== null && streakValue > 0) {
             badges.push(
                 ui.badge({
-                    key: "mission-control-streak",
+                    key: "opencode-mission-control-streak",
                     text: String(Math.round(streakValue)) + "d streak",
                     variant: "subtle",
                 })
@@ -2108,6 +2813,23 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             if (cost !== null && cost > 0) {
                 helpParts.push("$" + cost.toFixed(2) + " recorded");
+            }
+            let totalEstimate = 0;
+            if (readSettings().showApiEstimate && Array.isArray(data.models)) {
+                for (const entry of data.models) {
+                    if (!isRecord(entry) || !isRecord(entry.model) || !isRecord(entry.tokens)) continue;
+                    const cost = apiEquivalentCost(textOf(entry.model.id), {
+                        input: finite(entry.tokens.input),
+                        output: finite(entry.tokens.output),
+                        reasoning: finite(entry.tokens.reasoning),
+                        cacheRead: isRecord(entry.tokens.cache) ? finite(entry.tokens.cache.read) : null,
+                        cacheWrite: isRecord(entry.tokens.cache) ? finite(entry.tokens.cache.write) : null,
+                    });
+                    if (cost !== null && cost > 0) totalEstimate += cost;
+                }
+            }
+            if (totalEstimate > 0) {
+                helpParts.push("≈" + fmtMoney(totalEstimate) + " API-equiv. total (hypothetical)");
             }
             helpParts.push(fmtNumber(weekSteps) + " steps in the last 7 days");
             help = "Recorded activity: " + helpParts.join(" · ");
@@ -2163,6 +2885,12 @@ module.exports = plugin.defineWindow((ctx) => {
                     const topParts = ["Top · " + topKey, fmtNumber(top.steps) + " steps"];
                     if (top.input > 0) topParts.push(compactTokens(top.input) + " in");
                     if (top.output > 0) topParts.push(compactTokens(top.output) + " out");
+                    if (top.cacheRead > 0) topParts.push(compactTokens(top.cacheRead) + " cache");
+                    const topId = topKey.indexOf("/") >= 0 ? topKey.slice(topKey.indexOf("/") + 1) : topKey;
+                    if (readSettings().showApiEstimate) {
+                        const topEstimate = apiEstimateText(topId, top);
+                        if (topEstimate !== "") topParts.push(topEstimate);
+                    }
                     detail3 = topParts.join(" · ");
                 }
             }
@@ -2176,7 +2904,7 @@ module.exports = plugin.defineWindow((ctx) => {
         ];
         if (detail2) children.push(ui.text(detail2, DETAIL_STYLE));
         if (detail3) children.push(ui.text(detail3, DETAIL_STYLE));
-        return ui.col(tileProps("mission-control-activity", false, null, help), children);
+        return ui.col(tileProps("opencode-mission-control-activity", false, null, help), children);
     }
 
     // ---- Slot render ----------------------------------------------------------
@@ -2397,11 +3125,14 @@ module.exports = plugin.defineWindow((ctx) => {
             : { todos: [], subagents: [], activeTools: [], steps: [], planned: [], lastText: "" };
     }
 
-    // Memo version for the session bar: everything the bar renders. A redraw
-    // whose version is unchanged reuses the cached subtree instead of
-    // rebuilding it, so fires that change nothing the bar shows (model list,
-    // picker settle, identical task refetches) no longer flash the panel.
-    function sessionBarVersion(props, sessionId) {
+    // The session bar is two independent memos. The Tasks box rebuilds only
+    // when task content, subagent versions, or its expanded/selected state
+    // change; the status panel rebuilds only when the text it displays
+    // changes. Keying the whole bar on the raw health.key rebuilt the Tasks
+    // box on every poll, because uptimeSeconds, live tok/s and GPU jitter
+    // change health.key even when nothing the user reads has moved — that
+    // rebuild is what made the session tab flicker and reset.
+    function tasksBoxVersion(props, sessionId) {
         const todoParts = [];
         try {
             sessionTodosCache.forEach((entry, sid) => {
@@ -2420,9 +3151,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         } catch (err) { /* session list unavailable */ }
         return [
-            "mc-bar-v2",
-            isRecord(health) && typeof health.key === "string" ? health.key : "",
-            String(serverStore.Version()),
+            "mc-tasks-v1",
             String(tasksStore.Version()),
             localeId(),
             themeId(),
@@ -2431,6 +3160,53 @@ module.exports = plugin.defineWindow((ctx) => {
             todoParts.join(";"),
             childParts.join(";"),
         ].join("|");
+    }
+
+    function statusPanelVersion(props, sessionId) {
+        // Only the fields the status panel actually renders. Volatile health
+        // fields that never reach the screen (uptime, GPU power, engine
+        // version, request age) must not invalidate the memo.
+        let h = { label: "", sub: "", activity: "", perf: "", dot: "", quiet: false };
+        try {
+            const settings = readSettings();
+            const endpoint = parseServerUrl(settings.url);
+            h = healthPresentation(health, endpoint);
+        } catch (err) { /* fall back to an empty presentation */ }
+        return [
+            "mc-status-v1",
+            String(serverStore.Version()),
+            localeId(),
+            themeId(),
+            textOf(props && props.sessionId),
+            sessionId,
+            h.label || "",
+            h.sub || "",
+            h.activity || "",
+            h.perf || "",
+            h.warnings || "",
+            h.history || "",
+            h.dot || "",
+            h.quiet ? "quiet" : "loud",
+        ].join("|");
+    }
+
+    // Kick off stale task refetches without rebuilding anything. Memoized
+    // builders only run when their version changes, so without this the
+    // 4s task cache would never refresh while health polls keep the bar
+    // otherwise unchanged.
+    function kickTaskRefresh(sessionId) {
+        if (!sessionId) return;
+        try {
+            sessionTodos(sessionId);
+            const all = typeof Sessions.List === "function" ? Sessions.List() : [];
+            if (Array.isArray(all)) {
+                for (const child of all) {
+                    if (child && child.parentId === sessionId && typeof child.id === "string" && child.id !== "") {
+                        sessionTodos(child.id);
+                    }
+                }
+            }
+        } catch (err) { /* task refresh is best-effort */ }
     }
 
     // Compact status bar for active sessions: a task checklist on the left
@@ -2444,14 +3220,14 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (routed && typeof routed.id === "string") sessionId = routed.id;
             } catch (err) { /* no routed session */ }
         }
-        return view.Memo(
-            "mission-control-session-bar",
-            sessionBarVersion(props, sessionId),
-            () => buildSessionBar(view, props, sessionId)
-        );
+        kickTaskRefresh(sessionId);
+        return ui.row({ w: "full", gap: 8, align: "stretch" }, [
+            view.Memo("opencode-mission-control-tasks-box", tasksBoxVersion(props, sessionId), () => buildTasksBox(view, props, sessionId)),
+            view.Memo("opencode-mission-control-status-panel", statusPanelVersion(props, sessionId), () => buildStatusPanel(view, props, sessionId)),
+        ]);
     }
 
-    function buildSessionBar(view, props, sessionId) {
+    function buildStatusPanel(view, props, sessionId) {
         const settings = readSettings();
         const endpoint = parseServerUrl(settings.url);
         const h = healthPresentation(health, endpoint);
@@ -2462,10 +3238,10 @@ module.exports = plugin.defineWindow((ctx) => {
         const right = [];
         right.push(
             ui.iconButton({
-                key: "mission-control-settings",
+                key: "opencode-mission-control-settings",
                 icon: "settings-gear",
                 label: "Mission Control settings",
-                help: "Change server URL, API key, or env file",
+                help: "Change server URL, API key, env file, or update interval",
                 variant: "ghost",
                 size: "small",
                 onPress: view.Handler(() => {
@@ -2475,7 +3251,7 @@ module.exports = plugin.defineWindow((ctx) => {
         );
         right.push(
             ui.iconButton({
-                key: "mission-control-refresh",
+                key: "opencode-mission-control-refresh",
                 icon: "refresh",
                 label: "Refresh Mission Control",
                 help: "Refresh server status, workspace state and activity",
@@ -2491,21 +3267,64 @@ module.exports = plugin.defineWindow((ctx) => {
         // carries a stable key so the host updates nodes in place across
         // redraws instead of recreating them (recreation is what flickered).
         const topRow = [
-            ui.box(merge(DOT_STYLE, { fill: h.dot, key: "mission-control-status-dot" })),
-            ui.text(h.label, h.quiet ? SESSION_QUIET_STYLE : SESSION_MAIN_STYLE, { key: "mission-control-status-label" }),
-            ui.text(h.sub, merge(SUB_STYLE, { shrink: true, key: "mission-control-status-sub" })),
-            ui.spacer({ key: "mission-control-status-spacer" }),
+            ui.box(merge(DOT_STYLE, { fill: h.dot, key: "opencode-mission-control-status-dot" })),
+            ui.text(h.label, h.quiet ? SESSION_QUIET_STYLE : SESSION_MAIN_STYLE, { key: "opencode-mission-control-status-label" }),
+            ui.text(h.sub, merge(SUB_STYLE, { shrink: true, key: "opencode-mission-control-status-sub" })),
+            ui.spacer({ key: "opencode-mission-control-status-spacer" }),
         ];
         for (const node of right) topRow.push(node);
-        const rightChildren = [ui.row({ w: "full", align: "center", gap: 8, key: "mission-control-status-top" }, topRow)];
+        const rightChildren = [ui.row({ w: "full", align: "center", gap: 8, key: "opencode-mission-control-status-top" }, topRow)];
         if (h.activity) {
             rightChildren.push(
                 ui.text(
                     h.activity,
-                    merge(SUB_STYLE, { color: "text-muted", noWrap: false, truncate: false, wrap: true, key: "mission-control-status-activity" })
+                    merge(SUB_STYLE, { color: "text-muted", noWrap: false, truncate: false, wrap: true, key: "opencode-mission-control-status-activity" })
                 )
             );
         }
+        if (h.perf) {
+            rightChildren.push(
+                ui.text(
+                    h.perf,
+                    merge(SUB_STYLE, { color: "text-muted", noWrap: false, truncate: false, wrap: true, key: "opencode-mission-control-status-perf" })
+                )
+            );
+        }
+        if (h.history) {
+            rightChildren.push(
+                ui.text(
+                    h.history,
+                    merge(SUB_STYLE, { color: "text-muted", noWrap: false, truncate: false, wrap: true, key: "opencode-mission-control-status-history" })
+                )
+            );
+        }
+        if (h.warnings) {
+            rightChildren.push(
+                ui.text(
+                    "⚠ " + h.warnings,
+                    merge(SUB_STYLE, { color: "status-warning", noWrap: false, truncate: false, wrap: true, key: "opencode-mission-control-status-warnings" })
+                )
+            );
+        }
+        const propsOut = {
+            key: "opencode-mission-control-session",
+            grow: 1,
+            gap: 4,
+            pad: 8,
+            fill: "surface-1",
+            border: "border-weak",
+            radius: 10,
+            hover: "surface-2",
+            press: "surface-3",
+            cursor: "pointer",
+            role: "button",
+            help: h.help,
+            onPress: onPress,
+        };
+        return ui.col(propsOut, rightChildren);
+    }
+
+    function buildTasksBox(view, props, sessionId) {
         // Left column: the main session's task checklist (✓ done, ● current,
         // ○ pending) plus its running subagents, capped so the bar stays
         // compact.
@@ -2568,15 +3387,15 @@ module.exports = plugin.defineWindow((ctx) => {
                 ]
             );
         }
-        const taskRows = todos.slice(0, 8).map((t, i) => checklistRow(t.status, t.content, "mission-control-task-" + i));
+        const taskRows = todos.slice(0, 8).map((t, i) => checklistRow(t.status, t.content, "opencode-mission-control-task-" + i));
         if (todos.length > 8) {
-            taskRows.push(ui.text('+' + (todos.length - 8) + ' more', { key: "mission-control-task-more", size: 10, color: 'text-faint', noWrap: true }));
+            taskRows.push(ui.text('+' + (todos.length - 8) + ' more', { key: "opencode-mission-control-task-more", size: 10, color: 'text-faint', noWrap: true }));
         }
         const selectedSubagent = isRecord(tasksStore.Get()) && typeof tasksStore.Get().selected === 'string' ? tasksStore.Get().selected : '';
         const subagentRows = subagents.map((sub, idx) => {
             const detailed = selectedSubagent ? sub.sessionId === selectedSubagent : idx === 0;
             const subKey = typeof sub.sessionId === 'string' && sub.sessionId !== '' ? sub.sessionId : 'idx-' + idx;
-            const headerKey = 'mission-control-subagent-' + subKey;
+            const headerKey = 'opencode-mission-control-subagent-' + subKey;
             const header = ui.row(
                 {
                     key: headerKey,
@@ -2599,9 +3418,9 @@ module.exports = plugin.defineWindow((ctx) => {
             );
             const rows = [header];
             if (typeof sub.model === 'string' && sub.model !== '') {
-                rows.push(ui.text(sub.model + (sub.variant ? ' · ' + sub.variant : ''), { key: 'mission-control-sub-model-' + subKey, size: 10, color: 'text-faint', truncate: true }));
+                rows.push(ui.text(sub.model + (sub.variant ? ' · ' + sub.variant : ''), { key: 'opencode-mission-control-sub-model-' + subKey, size: 10, color: 'text-faint', truncate: true }));
             }
-            if (typeof sub.sessionId !== 'string' || sub.sessionId === '') return ui.col({ w: 'full', gap: 4, key: 'mission-control-subagent-row-' + subKey }, rows);
+            if (typeof sub.sessionId !== 'string' || sub.sessionId === '') return ui.col({ w: 'full', gap: 4, key: 'opencode-mission-control-subagent-row-' + subKey }, rows);
             const childData = sessionTodos(sub.sessionId);
             const planned = childData.todos.length > 0 ? childData.todos : (childData.planned || []);
             const steps = childData.steps || [];
@@ -2609,47 +3428,47 @@ module.exports = plugin.defineWindow((ctx) => {
                 // Compact: one status line (live tool, else step progress).
                 if (childData.activeTools.length > 0) {
                     const tool = childData.activeTools[childData.activeTools.length - 1];
-                    rows.push(ui.text('◐ ' + tool.name + (tool.label ? ' — ' + tool.label : ''), { key: 'mission-control-sub-tool-' + subKey, size: 10, color: 'status-info', truncate: true }));
+                    rows.push(ui.text('◐ ' + tool.name + (tool.label ? ' — ' + tool.label : ''), { key: 'opencode-mission-control-sub-tool-' + subKey, size: 10, color: 'status-info', truncate: true }));
                 } else if (planned.length > 0) {
                     const doneCount = planned.filter((t) => t.status === 'completed').length;
-                    rows.push(ui.text('Step ' + (doneCount + 1) + ' of ' + planned.length, { key: 'mission-control-sub-plan-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', noWrap: true }));
+                    rows.push(ui.text('Step ' + (doneCount + 1) + ' of ' + planned.length, { key: 'opencode-mission-control-sub-plan-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', noWrap: true }));
                 } else if (steps.length > 0) {
-                    rows.push(ui.text(steps.filter((s) => s.status === 'completed').length + '/' + steps.length + ' steps', { key: 'mission-control-sub-steps-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', noWrap: true }));
+                    rows.push(ui.text(steps.filter((s) => s.status === 'completed').length + '/' + steps.length + ' steps', { key: 'opencode-mission-control-sub-steps-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', noWrap: true }));
                 } else if (childData.lastText) {
-                    rows.push(ui.text('“' + childData.lastText + '”', { key: 'mission-control-sub-last-' + subKey, size: 10, color: 'text-weak', truncate: true }));
+                    rows.push(ui.text('“' + childData.lastText + '”', { key: 'opencode-mission-control-sub-last-' + subKey, size: 10, color: 'text-weak', truncate: true }));
                 }
-                return ui.col({ w: 'full', gap: 4, key: 'mission-control-subagent-row-' + subKey }, rows);
+                return ui.col({ w: 'full', gap: 4, key: 'opencode-mission-control-subagent-row-' + subKey }, rows);
             }
             if (planned.length > 0) {
                 const doneCount = planned.filter((t) => t.status === 'completed').length;
                 const current = planned.find((t) => t.status === 'in_progress') || planned.find((t) => t.status !== 'completed');
-                rows.push(ui.text('Step ' + (doneCount + 1) + ' of ' + planned.length + (current ? ' · ' + current.content : ' · done'), { key: 'mission-control-sub-plan-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', truncate: true }));
-                planned.slice(0, 8).forEach((t, i) => rows.push(checklistRow(t.status, t.content, 'mission-control-subtask-' + subKey + '-' + i)));
-                if (planned.length > 8) rows.push(ui.text('+' + (planned.length - 8) + ' more', { key: 'mission-control-subtask-more-' + subKey, size: 10, color: 'text-faint', noWrap: true }));
+                rows.push(ui.text('Step ' + (doneCount + 1) + ' of ' + planned.length + (current ? ' · ' + current.content : ' · done'), { key: 'opencode-mission-control-sub-plan-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', truncate: true }));
+                planned.slice(0, 8).forEach((t, i) => rows.push(checklistRow(t.status, t.content, 'opencode-mission-control-subtask-' + subKey + '-' + i)));
+                if (planned.length > 8) rows.push(ui.text('+' + (planned.length - 8) + ' more', { key: 'opencode-mission-control-subtask-more-' + subKey, size: 10, color: 'text-faint', noWrap: true }));
             } else if (steps.length > 0) {
                 const doneCount = steps.filter((s) => s.status === 'completed').length;
-                rows.push(ui.text(doneCount + '/' + steps.length + ' steps', { key: 'mission-control-sub-steps-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', noWrap: true }));
-                steps.slice(-8).forEach((step, i) => rows.push(checklistRow(step.status, step.name + (step.label ? ' — ' + step.label : ''), 'mission-control-substep-' + subKey + '-' + i)));
-                if (steps.length > 8) rows.push(ui.text('+' + (steps.length - 8) + ' earlier', { key: 'mission-control-substeps-more-' + subKey, size: 10, color: 'text-faint', noWrap: true }));
+                rows.push(ui.text(doneCount + '/' + steps.length + ' steps', { key: 'opencode-mission-control-sub-steps-' + subKey, size: 10, weight: 'semibold', color: 'text-muted', noWrap: true }));
+                steps.slice(-8).forEach((step, i) => rows.push(checklistRow(step.status, step.name + (step.label ? ' — ' + step.label : ''), 'opencode-mission-control-substep-' + subKey + '-' + i)));
+                if (steps.length > 8) rows.push(ui.text('+' + (steps.length - 8) + ' earlier', { key: 'opencode-mission-control-substeps-more-' + subKey, size: 10, color: 'text-faint', noWrap: true }));
             } else if (childData.lastText) {
-                rows.push(ui.text('“' + childData.lastText + '”', { key: 'mission-control-sub-last-' + subKey, size: 11, color: 'text-weak', truncate: true }));
+                rows.push(ui.text('“' + childData.lastText + '”', { key: 'opencode-mission-control-sub-last-' + subKey, size: 11, color: 'text-weak', truncate: true }));
             }
             if (childData.activeTools.length > 0) {
                 const tool = childData.activeTools[childData.activeTools.length - 1];
-                rows.push(ui.text('◐ ' + tool.name + (tool.label ? ' — ' + tool.label : ''), { key: 'mission-control-sub-tool-' + subKey, size: 10, color: 'status-info', truncate: true }));
+                rows.push(ui.text('◐ ' + tool.name + (tool.label ? ' — ' + tool.label : ''), { key: 'opencode-mission-control-sub-tool-' + subKey, size: 10, color: 'status-info', truncate: true }));
             }
             if (isRecord(sub.usage)) {
                 const parts = [];
                 if (finite(sub.usage.inputTokens) > 0) parts.push(compactTokens(sub.usage.inputTokens) + ' in');
                 if (finite(sub.usage.outputTokens) > 0) parts.push(compactTokens(sub.usage.outputTokens) + ' out');
                 if (finite(sub.cost) > 0) parts.push(fmtMoney(sub.cost));
-                if (parts.length > 0) rows.push(ui.text(parts.join(' · '), { key: 'mission-control-sub-usage-' + subKey, size: 10, color: 'text-weak', truncate: true }));
+                if (parts.length > 0) rows.push(ui.text(parts.join(' · '), { key: 'opencode-mission-control-sub-usage-' + subKey, size: 10, color: 'text-weak', truncate: true }));
             }
-            return ui.col({ w: 'full', gap: 4, key: 'mission-control-subagent-row-' + subKey }, rows);
+            return ui.col({ w: 'full', gap: 4, key: 'opencode-mission-control-subagent-row-' + subKey }, rows);
         });
         const leftBody = [];
         if (todos.length > 0) leftBody.push(...taskRows);
-        else if (subagents.length === 0) leftBody.push(ui.text('No tasks yet', { key: "mission-control-tasks-empty", size: 11, color: 'text-weaker', noWrap: true }));
+        else if (subagents.length === 0) leftBody.push(ui.text('No tasks yet', { key: "opencode-mission-control-tasks-empty", size: 11, color: 'text-weaker', noWrap: true }));
         leftBody.push(...subagentRows);
         // Tasks get their own box on the far left, beside the status bar.
         // Clicking its header expands it to show up to 8 planned-task rows
@@ -2660,13 +3479,13 @@ module.exports = plugin.defineWindow((ctx) => {
         if (subagents.length > 0) summaryParts.push(subagents.length + " subagent" + (subagents.length === 1 ? "" : "s") + " running");
         const collapsedBody = [
             ui.text(summaryParts.length > 0 ? summaryParts.join(" · ") : "No tasks yet", {
-                key: "mission-control-tasks-summary",
+                key: "opencode-mission-control-tasks-summary",
                 size: 11, color: "text-weaker", truncate: true,
             }),
         ];
         const tasksBox = ui.col(
             {
-                key: "mission-control-tasks",
+                key: "opencode-mission-control-tasks",
                 w: 380,
                 gap: 4,
                 pad: 8,
@@ -2678,47 +3497,35 @@ module.exports = plugin.defineWindow((ctx) => {
             [
                 ui.row(
                     {
-                        key: "mission-control-tasks-header",
+                        key: "opencode-mission-control-tasks-header",
                         w: "full", gap: 6, align: "center",
                         cursor: "pointer",
                         onPress: view.Handler(() => {
-                            const current = isRecord(tasksStore.Get()) && tasksStore.Get().expanded === true;
-                            tasksStore.Set({ expanded: !current });
+                            const current = isRecord(tasksStore.Get()) ? tasksStore.Get() : {};
+                            // Preserve the selected subagent: Set replaces the
+                            // whole store value, so omitting it reset the
+                            // detailed subagent back to the first one.
+                            tasksStore.Set({
+                                expanded: current.expanded !== true,
+                                selected: typeof current.selected === "string" ? current.selected : "",
+                            });
                             changed.Fire();
                         }),
                     },
                     [
-                        ui.icon("checklist", { key: "mission-control-tasks-header-icon", size: 12, color: "text-muted" }),
-                        ui.text("Tasks", { key: "mission-control-tasks-header-label", size: 11, weight: "semibold", color: "text-muted" }),
+                        ui.icon("checklist", { key: "opencode-mission-control-tasks-header-icon", size: 12, color: "text-muted" }),
+                        ui.text("Tasks", { key: "opencode-mission-control-tasks-header-label", size: 11, weight: "semibold", color: "text-muted" }),
                         todos.length > 0
-                            ? ui.badge({ key: "mission-control-tasks-header-badge", text: taskDone + "/" + todos.length, variant: taskDone === todos.length ? "success" : "accent" })
+                            ? ui.badge({ key: "opencode-mission-control-tasks-header-badge", text: taskDone + "/" + todos.length, variant: taskDone === todos.length ? "success" : "accent" })
                             : null,
-                        ui.col({ key: "mission-control-tasks-header-grow", grow: 1 }),
-                        ui.icon(tasksExpanded ? "chevron-down" : "chevron-right", { key: "mission-control-tasks-header-chevron", size: 12, color: "text-muted" }),
+                        ui.col({ key: "opencode-mission-control-tasks-header-grow", grow: 1 }),
+                        ui.icon(tasksExpanded ? "chevron-down" : "chevron-right", { key: "opencode-mission-control-tasks-header-chevron", size: 12, color: "text-muted" }),
                     ]
                 ),
                 ...(tasksExpanded ? leftBody : collapsedBody),
             ]
         );
-        const propsOut = {
-            key: "mission-control-session",
-            grow: 1,
-            gap: 4,
-            pad: 8,
-            fill: "surface-1",
-            border: "border-weak",
-            radius: 10,
-            hover: "surface-2",
-            press: "surface-3",
-            cursor: "pointer",
-            role: "button",
-            help: h.help,
-            onPress: onPress,
-        };
-        // Stretch, not start: the tasks box and the status panel always share
-        // one height, so the collapsed tasks box reads as part of the same
-        // panel row instead of a short detached pill beside a taller panel.
-        return ui.row({ w: "full", gap: 8, align: "stretch" }, [tasksBox, ui.col(propsOut, rightChildren)]);
+        return tasksBox;
     }
 
     // composer.before draws the compact bar only in active sessions; the draft
@@ -2772,6 +3579,33 @@ module.exports = plugin.defineWindow((ctx) => {
                 : null;
         const statsRes = safeResource(STATS_PATH, String(tick.Version()), serverKey);
 
+        // Render last-good payloads while a refetch is in flight instead of
+        // flashing "Loading activity…" / "Reading git state…" placeholders.
+        const statsPayload = resourceJson(statsRes);
+        if (statsPayload) lastStatsPayload = statsPayload;
+        const displayStatsRes =
+            statsPayload || !lastStatsPayload ? statsRes : { status: "ready", json: lastStatsPayload };
+        const vcsPayload = resourceJson(vcsRes);
+        const statusPayload = resourceJson(statusRes);
+        if (dir !== "") {
+            const prev = lastVcsCache && lastVcsCache.dir === dir ? lastVcsCache : null;
+            if (vcsPayload || statusPayload) {
+                lastVcsCache = {
+                    dir: dir,
+                    vcs: vcsPayload || (prev ? prev.vcs : null),
+                    status: statusPayload || (prev ? prev.status : null),
+                };
+            }
+        }
+        const displayVcsRes =
+            vcsPayload || !lastVcsCache || lastVcsCache.dir !== dir || !lastVcsCache.vcs
+                ? vcsRes
+                : { status: "ready", json: lastVcsCache.vcs };
+        const displayStatusRes =
+            statusPayload || !lastVcsCache || lastVcsCache.dir !== dir || !lastVcsCache.status
+                ? statusRes
+                : { status: "ready", json: lastVcsCache.status };
+
         const modelKey = model
             ? textOf(model.providerId) +
               "/" +
@@ -2805,6 +3639,20 @@ module.exports = plugin.defineWindow((ctx) => {
         ].join("|");
 
         return view.Memo("mission-control", version, () => {
+            try {
+                return buildDashboardBody(view, dir, model, agent, info, endpoint, displayStatsRes, displayVcsRes, displayStatusRes);
+            } catch (err) {
+                // Never let a tile error blank the whole dashboard slot: show
+                // the failure instead so it can be diagnosed in the app.
+                return ui.col(ROOT, [
+                    ui.text("Mission Control", TITLE_STYLE),
+                    ui.text("Dashboard failed to render: " + messageOf(err), { size: 12, color: "status-danger", wrap: true }),
+                ]);
+            }
+        });
+    }
+
+    function buildDashboardBody(view, dir, model, agent, info, endpoint, displayStatsRes, displayVcsRes, displayStatusRes) {
             const now = System.Now();
             let offsetSeconds = 0;
             try {
@@ -2825,11 +3673,18 @@ module.exports = plugin.defineWindow((ctx) => {
             ]);
             const headerRight = ui.row(HEADER_RIGHT, [
                 ui.text(greetingText, GREETING_STYLE),
+                ui.button({
+                    key: "opencode-mission-control-stats-open",
+                    text: "Stats",
+                    variant: "ghost",
+                    size: "small",
+                    onPress: view.Handler(() => openStatsDialog()),
+                }),
                 ui.iconButton({
-                    key: "mission-control-settings",
+                    key: "opencode-mission-control-settings",
                     icon: "settings-gear",
                     label: "Mission Control settings",
-                    help: "Change server URL, API key, or env file",
+                    help: "Change server URL, API key, env file, or update interval",
                     variant: "ghost",
                     size: "small",
                     onPress: view.Handler(() => {
@@ -2837,7 +3692,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     }),
                 }),
                 ui.iconButton({
-                    key: "mission-control-refresh",
+                    key: "opencode-mission-control-refresh",
                     icon: "refresh",
                     label: "Refresh Mission Control",
                     help: "Refresh server status, workspace state and activity",
@@ -2853,12 +3708,11 @@ module.exports = plugin.defineWindow((ctx) => {
                 ui.row(HEADER, [headerLeft, headerRight]),
                 ui.row(TILES, [
                     routerTile(view, endpoint),
-                    modelTile(model, info, agent, statsRes),
-                    workspaceTile(view, dir, vcsRes, statusRes),
-                    activityTile(view, statsRes, now, offsetSeconds),
+                    modelTile(model, info, agent, displayStatsRes),
+                    workspaceTile(view, dir, displayVcsRes, displayStatusRes),
+                    activityTile(view, displayStatsRes, now, offsetSeconds),
                 ]),
             ]);
-        });
     }
 
     // ---- Settings dialog ------------------------------------------------------
@@ -2871,30 +3725,63 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function renderSettingsDialog(view) {
         const version = [
-            "mc-settings-v2",
+            "mc-settings-v4",
             String(serverStore.Version()),
             String(dialogChanged.Version()),
             String(urlEditor.Version()),
             String(apiKeyEditor.Version()),
             String(envFileEditor.Version()),
             String(envKeyEditor.Version()),
+            String(pollIntervalEditor.Version()),
+            String(pollBackgroundIntervalEditor.Version()),
             themeId(),
             localeId(),
         ].join("|");
-        return view.Memo("mission-control-settings", version, () => {
+        return view.Memo("opencode-mission-control-settings", version, () => {
+            if (!featureDraft) syncFeatureDraft();
+            function featureCheckbox(key, label, description) {
+                // A switch beside a wrapping label/description column: the
+                // checkbox control does not wrap long descriptions, so they
+                // ran off the edge of the dialog.
+                return ui.row(
+                    { key: "opencode-mission-control-settings-toggle-" + key, w: "full", gap: 8, align: "start" },
+                    [
+                        ui.switch({
+                            key: "opencode-mission-control-settings-toggle-" + key + "-switch",
+                            shrink: false,
+                            checked: featureDraft[key] === true,
+                            onChange: view.Handler((event) => {
+                                if (!featureDraft) featureDraft = {};
+                                featureDraft[key] = !!(event && event.checked === true);
+                                dialogChanged.Fire();
+                            }),
+                        }),
+                        ui.col({ key: "opencode-mission-control-settings-toggle-" + key + "-text", grow: 1, minW: 0, gap: 2 }, [
+                            ui.text(label, { key: "opencode-mission-control-settings-toggle-" + key + "-label", size: 12.5, weight: "semibold", color: "text-strong", wrap: true }),
+                            ui.text(description, { key: "opencode-mission-control-settings-toggle-" + key + "-desc", size: 11.5, color: "text-weak", wrap: true }),
+                        ]),
+                    ]
+                );
+            }
             const err = serverUrlError(urlEditor.Text());
             const keyErr = envFileEditor.Text().trim() !== "" ? envKeyError(envKeyEditor.Text()) : "";
+            const pollIntervalErr = intervalError(pollIntervalEditor.Text(), MIN_POLL_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS);
+            const pollBackgroundIntervalErr = intervalError(
+                pollBackgroundIntervalEditor.Text(),
+                MIN_POLL_BACKGROUND_INTERVAL_SECONDS,
+                MAX_POLL_BACKGROUND_INTERVAL_SECONDS
+            );
             return ui.col(DIALOG_ROOT, [
                 ui.dialogHeader({
                     title: "Mission Control",
-                    description: "Generic OpenAI-compatible server connection and credentials",
+                    description: "Generic OpenAI-compatible server connection, credentials, and update interval",
                 }),
                 ui.box(DIALOG_DIVIDER),
                 ui.col(DIALOG_BODY, [
                     fieldGroup(
                         "SERVER URL",
                         ui.field({
-                            key: "mission-control-settings-url",
+                            key: "opencode-mission-control-settings-url",
                             editor: urlEditor,
                             w: "full",
                             size: "normal",
@@ -2912,7 +3799,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     fieldGroup(
                         "API KEY",
                         ui.field({
-                            key: "mission-control-settings-key",
+                            key: "opencode-mission-control-settings-key",
                             editor: apiKeyEditor,
                             w: "full",
                             size: "normal",
@@ -2926,7 +3813,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     fieldGroup(
                         "ENV FILE",
                         ui.field({
-                            key: "mission-control-settings-env-file",
+                            key: "opencode-mission-control-settings-env-file",
                             editor: envFileEditor,
                             w: "full",
                             size: "normal",
@@ -2939,7 +3826,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     fieldGroup(
                         "ENV KEY NAME",
                         ui.field({
-                            key: "mission-control-settings-env-key",
+                            key: "opencode-mission-control-settings-env-key",
                             editor: envKeyEditor,
                             w: "full",
                             size: "normal",
@@ -2953,11 +3840,56 @@ module.exports = plugin.defineWindow((ctx) => {
                             : "Variable to read from the env file. Defaults to API_KEY.",
                         keyErr !== ""
                     ),
+                    fieldGroup(
+                        "UPDATE INTERVAL (SECONDS)",
+                        ui.field({
+                            key: "opencode-mission-control-settings-poll-interval",
+                            editor: pollIntervalEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            icon: "refresh",
+                            placeholder: String(DEFAULT_POLL_INTERVAL_SECONDS),
+                            invalid: pollIntervalErr !== "",
+                        }),
+                        pollIntervalErr !== ""
+                            ? pollIntervalErr
+                            : "How often /v1/models, /v1/status and /metrics are re-probed on the new-session, Home and session screens. Use 1–2 for near real-time speed and usage; higher values reduce server load.",
+                        pollIntervalErr !== ""
+                    ),
+                    fieldGroup(
+                        "BACKGROUND UPDATE INTERVAL (SECONDS)",
+                        ui.field({
+                            key: "opencode-mission-control-settings-poll-background-interval",
+                            editor: pollBackgroundIntervalEditor,
+                            w: "full",
+                            size: "normal",
+                            dir: "ltr",
+                            mono: true,
+                            placeholder: String(DEFAULT_POLL_BACKGROUND_INTERVAL_SECONDS),
+                            invalid: pollBackgroundIntervalErr !== "",
+                        }),
+                        pollBackgroundIntervalErr !== ""
+                            ? pollBackgroundIntervalErr
+                            : "Used when Mission Control is not on a visible dashboard route. Use 5–300 seconds.",
+                        pollBackgroundIntervalErr !== ""
+                    ),
+                    ui.col(FIELD_GROUP, [
+                        ui.text("FEATURES", FIELD_LABEL),
+                        featureCheckbox("showApiEstimate", "API-equivalent $ estimates", "Show hypothetical ≈$ API-equiv. costs on the Model and Activity tiles. Recorded cost stays as-is."),
+                        featureCheckbox("showPerfHistory", "Perf history", "Show the recent gen/prefill history line and sparkline on the server tile and session bar."),
+                        featureCheckbox("showWarnings", "Threshold warnings", "Show GPU temp, VRAM, KV and queue warnings, and toast when one first appears."),
+                        featureCheckbox("showModelsButton", "All models button", "Show the “All models…” button on the server tile."),
+                        featureCheckbox("showModelControls", "Model load / unload", "Show Load / Unload buttons in the All models dialog (Basalt POST /v1/load and /v1/unload)."),
+                        featureCheckbox("showBench", "Benchmark", "Show the Benchmark button on the server tile with Basalt’s four-fixture bench and run history."),
+                        featureCheckbox("offlineBackoff", "Offline backoff", "Double the probe delay while the server is unreachable (capped at 30s). Off keeps the fixed interval."),
+                    ]),
                 ]),
                 ui.row(DIALOG_FOOTER, [
                     ui.spacer(),
                     ui.button({
-                        key: "mission-control-settings-cancel",
+                        key: "opencode-mission-control-settings-cancel",
                         text: "Cancel",
                         variant: "neutral",
                         onPress: view.Handler(() => {
@@ -2965,10 +3897,10 @@ module.exports = plugin.defineWindow((ctx) => {
                         }),
                     }),
                     ui.button({
-                        key: "mission-control-settings-save",
+                        key: "opencode-mission-control-settings-save",
                         text: "Save",
                         variant: "contrast",
-                        disabled: err !== "" || keyErr !== "",
+                        disabled: err !== "" || keyErr !== "" || pollIntervalErr !== "" || pollBackgroundIntervalErr !== "",
                         onPress: view.Handler(() => {
                             saveSettings();
                         }),
@@ -2978,22 +3910,430 @@ module.exports = plugin.defineWindow((ctx) => {
         });
     }
 
+    function openModelsDialog() {
+        if (disposed) return;
+        try {
+            Dialog.Open(MODELS_DIALOG_ID);
+        } catch (err) {
+            Toast.Error("Mission Control", messageOf(err));
+        }
+    }
+
+    function renderModelsDialog(view) {
+        return view.Memo("opencode-mission-control-models", String(changed.Version()) + "|" + (isRecord(health) && typeof health.key === "string" ? health.key : ""), () => {
+            const details = Array.isArray(health.modelDetails) ? health.modelDetails : [];
+            const loadedSet = new Set(Array.isArray(health.loadedNames) ? health.loadedNames : []);
+            const rows = details.map((d) => {
+                const statusText = textOf(d.status).toLowerCase();
+                const isLoaded = loadedSet.has(d.id) || statusText === "loaded";
+                const parts = [];
+                if (finite(d.ctx) !== null && finite(d.ctx) > 0) parts.push(compactTokens(finite(d.ctx)) + " ctx");
+                if (finite(d.slots) !== null && finite(d.slots) > 0) parts.push(finite(d.slots) + " slots");
+                if (textOf(d.kv) !== "") parts.push("KV " + textOf(d.kv));
+                if (finite(d.running) !== null && finite(d.running) > 0) parts.push(finite(d.running) + " running");
+                if (finite(d.queued) !== null && finite(d.queued) > 0) parts.push(finite(d.queued) + " queued");
+                if (finite(d.parkedMib) !== null && finite(d.parkedMib) > 0) parts.push(trimNumber(finite(d.parkedMib) / 1024) + " GB parked");
+                if (d.asleep === true) parts.push("asleep");
+                if (d.vision === true) parts.push("vision");
+                const rowKey = "opencode-mission-control-model-row-" + d.id;
+                const head = [
+                    ui.text(d.id, { key: rowKey + "-name", size: 12.5, weight: "semibold", color: "text-strong", noWrap: true, truncate: true, shrink: true }),
+                    ui.col({ key: rowKey + "-grow", grow: 1 }),
+                    ui.badge({
+                        key: rowKey + "-badge",
+                        text: d.asleep === true ? "asleep" : isLoaded ? "loaded" : statusText !== "" ? statusText : "unloaded",
+                        variant: isLoaded ? "success" : "neutral",
+                    }),
+                ];
+                if (readSettings().showModelControls) {
+                    const busy = loadState && loadState.id === d.id;
+                    head.push(
+                        ui.button({
+                            key: rowKey + "-control",
+                            text: busy ? (loadState.action === "unload" ? "Unloading…" : "Loading…") : isLoaded ? "Unload" : "Load",
+                            variant: isLoaded ? "neutral" : "contrast",
+                            size: "small",
+                            shrink: false,
+                            disabled: !!busy,
+                            onPress: view.Handler(() => controlModel(d.id, isLoaded ? "unload" : "load")),
+                        })
+                    );
+                }
+                return ui.col({ key: rowKey, w: "full", gap: 2, pad: 8, fill: "surface-1", border: "border-weak", radius: 8 }, [
+                    ui.row({ key: rowKey + "-head", w: "full", align: "center", gap: 8 }, head),
+                    ui.text(parts.length > 0 ? parts.join(" · ") : "No runtime details", { key: rowKey + "-detail", size: 11, color: "text-muted", wrap: true }),
+                ]);
+            });
+            const body =
+                details.length > 0
+                    ? rows
+                    : [
+                          ui.text(
+                              health.state === "online" ? "No per-model details reported by this server." : "No model data yet — the server is being checked.",
+                              { key: "opencode-mission-control-models-empty", size: 12, color: "text-muted", wrap: true }
+                          ),
+                      ];
+            return ui.col(DIALOG_ROOT, [
+                ui.dialogHeader({
+                    title: "Models",
+                    description: details.length > 0 ? details.length + " models · " + loadedSet.size + " loaded" : "Server models",
+                }),
+                ui.box(DIALOG_DIVIDER),
+                ui.col(DIALOG_BODY, body),
+                ui.row(DIALOG_FOOTER, [
+                    ui.spacer(),
+                    ui.button({
+                        key: "opencode-mission-control-models-close",
+                        text: "Close",
+                        variant: "contrast",
+                        onPress: view.Handler(() => Dialog.Close()),
+                    }),
+                ]),
+            ]);
+        });
+    }
+
+    function openBenchDialog() {
+        if (disposed) return;
+        if (!benchModel) {
+            if (Array.isArray(health.loadedNames) && health.loadedNames.length > 0) benchModel = health.loadedNames[0];
+            else if (textOf(health.healthModel) !== "") benchModel = textOf(health.healthModel);
+        }
+        try {
+            Dialog.Open(BENCH_DIALOG_ID);
+        } catch (err) {
+            Toast.Error("Mission Control", messageOf(err));
+        }
+    }
+
+    function renderBenchDialog(view) {
+        return view.Memo(
+            "opencode-mission-control-bench",
+            String(benchChanged.Version()) + "|" + String(changed.Version()) + "|" + benchModel + "|" + (isRecord(health) && typeof health.key === "string" ? health.key : ""),
+            () => {
+                const details = Array.isArray(health.modelDetails) ? health.modelDetails : [];
+                const options = details.map((d) => ({ value: d.id, label: d.id }));
+                const loadedSet = new Set(Array.isArray(health.loadedNames) ? health.loadedNames : []);
+                if (benchModel === "" && options.length > 0) benchModel = options[0].value;
+                const active = !!(benchState && benchState.active);
+                const rows = BENCH_ORDER.map((id) => {
+                    const state = benchState && benchState.rows ? benchState.rows[id] : null;
+                    let value = "pending";
+                    let extra = "";
+                    let deltaText = "";
+                    if (state && state.state === "running") value = "running…";
+                    else if (state && state.state === "done" && state.r) {
+                        value = trimNumber(finite(state.r.tps)) + " tok/s" + (state.r.est ? " (est.)" : "");
+                        if (id === "prefill") {
+                            if (finite(state.r.n) !== null) extra = finite(state.r.n) + " prompt tokens";
+                        } else {
+                            if (state.r.acc !== null && state.r.acc !== undefined) extra = "acceptance " + trimNumber(state.r.acc) + "% · len " + trimNumber(state.r.len);
+                            if (finite(state.r.n) !== null) extra += (extra ? " · " : "") + finite(state.r.n) + " tokens";
+                        }
+                        if (benchState && benchState.previous && isRecord(benchState.previous.rows) && isRecord(benchState.previous.rows[id])) {
+                            const pct = benchDeltaPct(state.r.tps, benchState.previous.rows[id].tps);
+                            if (pct !== null && pct !== 0) deltaText = (pct > 0 ? "▲ " : "▼ ") + Math.abs(pct).toFixed(1) + "% vs previous";
+                        }
+                    }
+                    const head = [
+                        ui.text(id, { key: "opencode-mission-control-bench-row-" + id + "-name", size: 12.5, weight: "semibold", color: "text-strong", noWrap: true }),
+                        ui.col({ key: "opencode-mission-control-bench-row-" + id + "-grow", grow: 1 }),
+                    ];
+                    if (deltaText !== "") {
+                        head.push(ui.badge({ key: "opencode-mission-control-bench-row-" + id + "-delta", text: deltaText, variant: "neutral" }));
+                    }
+                    head.push(ui.text(value, { key: "opencode-mission-control-bench-row-" + id + "-value", size: 12.5, weight: "semibold", color: "text-strong", noWrap: true }));
+                    const body = [ui.row({ key: "opencode-mission-control-bench-row-" + id + "-head", w: "full", align: "center", gap: 8 }, head)];
+                    if (extra !== "") {
+                        body.push(ui.text(extra, { key: "opencode-mission-control-bench-row-" + id + "-extra", size: 11, color: "text-muted", wrap: true }));
+                    }
+                    return ui.col({ key: "opencode-mission-control-bench-row-" + id, w: "full", gap: 2, pad: 8, fill: "surface-1", border: "border-weak", radius: 8 }, body);
+                });
+                const history = benchHistory();
+                const historySection =
+                    history.length > 0
+                        ? [
+                              ui.text("PREVIOUS RUNS", FIELD_LABEL),
+                              ui.col(
+                                  { key: "opencode-mission-control-bench-history", w: "full", gap: 6 },
+                                  history.slice(0, 6).map((run, i) =>
+                                      ui.row({ key: "opencode-mission-control-bench-history-" + i, w: "full", align: "center", gap: 8 }, [
+                                          ui.text(textOf(run.model) || "model", { key: "opencode-mission-control-bench-history-" + i + "-model", size: 12, weight: "semibold", color: "text-strong", noWrap: true, truncate: true, shrink: true }),
+                                          ui.col({ key: "opencode-mission-control-bench-history-" + i + "-grow", grow: 1 }),
+                                          ui.text(fmtDate(finite(run.at) || 0, "short") || "", { key: "opencode-mission-control-bench-history-" + i + "-date", size: 11, color: "text-weak", noWrap: true }),
+                                          ui.text(benchSummary(run), { key: "opencode-mission-control-bench-history-" + i + "-summary", size: 11, color: "text-muted", noWrap: true, truncate: true, shrink: true }),
+                                      ])
+                                  )
+                              ),
+                          ]
+                        : null;
+                const benchBodyChildren = [
+                    ui.row({ key: "opencode-mission-control-bench-picker-row", w: "full", align: "center", gap: 8 }, [
+                        ui.text("Model", { key: "opencode-mission-control-bench-picker-label", size: 12.5, weight: "semibold", color: "text-strong", noWrap: true }),
+                        ui.select({
+                            key: "opencode-mission-control-bench-picker",
+                            value: benchModel,
+                            options: options,
+                            disabled: active || options.length === 0,
+                            onChange: view.Handler((event) => {
+                                benchModel = textOf(event && event.value);
+                                benchChanged.Fire();
+                            }),
+                        }),
+                    ]),
+                ];
+                if (benchState && benchState.msg) {
+                    benchBodyChildren.push(
+                        ui.text(benchState.msg, { key: "opencode-mission-control-bench-msg", size: 12, color: "status-danger", wrap: true })
+                    );
+                }
+                benchBodyChildren.push(ui.col({ key: "opencode-mission-control-bench-rows", w: "full", gap: 8 }, rows));
+                if (historySection) benchBodyChildren.push.apply(benchBodyChildren, historySection);
+                const runDisabled = active || options.length === 0 || benchModel === "" || !loadedSet.has(benchModel);
+                const runHint =
+                    !active && benchModel !== "" && !loadedSet.has(benchModel)
+                        ? "Load " + benchModel + " from All models… first — the bench runs against the loaded model."
+                        : "Four fixtures in a fixed order (conv, struct, prose, prefill). Can take a few minutes.";
+                return ui.col(DIALOG_ROOT, [
+                    ui.dialogHeader({
+                        title: "Benchmark",
+                        description: benchState && benchState.result ? benchState.result.model + " · latest run" : "Basalt web bench, run locally",
+                    }),
+                    ui.box(DIALOG_DIVIDER),
+                    ui.col(DIALOG_BODY, benchBodyChildren),
+                    ui.row(DIALOG_FOOTER, [
+                        ui.text(runHint, { key: "opencode-mission-control-bench-hint", size: 11.5, color: "text-weak", wrap: true, shrink: true, grow: 1 }),
+                        ui.button({
+                            key: "opencode-mission-control-bench-close",
+                            text: "Close",
+                            variant: "neutral",
+                            onPress: view.Handler(() => Dialog.Close()),
+                        }),
+                        ui.button({
+                            key: "opencode-mission-control-bench-run",
+                            text: active ? "Running…" : "Run benchmark",
+                            variant: "contrast",
+                            disabled: runDisabled,
+                            onPress: view.Handler(() => runBench(benchModel)),
+                        }),
+                    ]),
+                ]);
+            }
+        );
+    }
+
+    function openStatsDialog() {
+        if (disposed) return;
+        try {
+            Dialog.Open(STATS_DIALOG_ID);
+        } catch (err) {
+            Toast.Error("Mission Control", messageOf(err));
+        }
+    }
+
+    function renderStatsDialog(view) {
+        return view.Memo(
+            "opencode-mission-control-stats",
+            String(tick.Version()) + "|" + themeId() + "|" + localeId(),
+            () => {
+                let offsetSeconds = 0;
+                try {
+                    const off = finite(System.UtcOffset(System.Now()));
+                    if (off !== null) offsetSeconds = off;
+                } catch (err) {
+                    offsetSeconds = 0;
+                }
+                const now = System.Now();
+                const localDate = new Date(now + offsetSeconds * 1000);
+                const year = localDate.getUTCFullYear();
+                const todayNum = localDayNumber(now, offsetSeconds);
+                const statsRes = safeResource(STATS_PATH, String(tick.Version()), "");
+                const payload = resourceJson(statsRes);
+                const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
+                if (!data) {
+                    return ui.col(DIALOG_ROOT, [
+                        ui.dialogHeader({ title: "Stats", description: "opencode usage for " + year }),
+                        ui.box(DIALOG_DIVIDER),
+                        ui.col(DIALOG_BODY, [
+                            ui.text("Loading stats…", { key: "opencode-mission-control-stats-loading", size: 12, color: "text-muted", wrap: true }),
+                        ]),
+                        ui.row(DIALOG_FOOTER, [
+                            ui.spacer(),
+                            ui.button({
+                                key: "opencode-mission-control-stats-close",
+                                text: "Close",
+                                variant: "contrast",
+                                onPress: view.Handler(() => Dialog.Close()),
+                            }),
+                        ]),
+                    ]);
+                }
+                const stepsByDay = {};
+                let maxSteps = 0;
+                if (Array.isArray(data.activity)) {
+                    for (const item of data.activity) {
+                        if (!isRecord(item)) continue;
+                        const key = textOf(item.date).slice(0, 10);
+                        if (key.length !== 10) continue;
+                        const value = finite(item.steps);
+                        if (value === null) continue;
+                        const sum = Math.max(0, value) + Math.max(0, finite(stepsByDay[key]) || 0);
+                        stepsByDay[key] = sum;
+                        if (sum > maxSteps) maxSteps = sum;
+                    }
+                }
+                // Monday-first week columns covering Jan 1 .. Dec 31.
+                const jan1 = Math.floor(Date.UTC(year, 0, 1) / DAY_MS);
+                const jan1Weekday = (new Date(jan1 * DAY_MS).getUTCDay() + 6) % 7;
+                const firstDay = jan1 - jan1Weekday;
+                const dec31 = Math.floor(Date.UTC(year, 11, 31) / DAY_MS);
+                const weeks = [];
+                for (let start = firstDay; start <= dec31; start += 7) {
+                    const week = [];
+                    for (let row = 0; row < 7; row += 1) {
+                        const dayNum = start + row;
+                        week.push(dayNum >= firstDay && dayNum <= dec31 ? dayNum : null);
+                    }
+                    weeks.push(week);
+                }
+                const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+                const monthColumns = new Array(weeks.length).fill(null);
+                for (let w = 0; w < weeks.length; w += 1) {
+                    for (const dayNum of weeks[w]) {
+                        if (dayNum === null) continue;
+                        const d = new Date(dayNum * DAY_MS);
+                        if (d.getUTCDate() === 1) monthColumns[w] = monthNames[d.getUTCMonth()];
+                    }
+                }
+                const monthLabels = monthColumns.map((label, w) =>
+                    label !== null
+                        ? ui.text(label, { key: "opencode-mission-control-stats-month-" + w, size: 11, color: "text-weak", w: 13, noWrap: true })
+                        : ui.box({ key: "opencode-mission-control-stats-month-spacer-" + w, w: 13, h: 12 })
+                );
+                const levelFor = (steps) => {
+                    if (!(steps > 0) || maxSteps <= 0) return 0;
+                    return Math.min(4, Math.max(1, Math.ceil((steps / maxSteps) * 4)));
+                };
+                const levelOpacity = [1, 0.25, 0.45, 0.7, 1];
+                const weekColumns = weeks.map((week, w) => {
+                    const cells = week.map((dayNum, row) => {
+                        if (dayNum === null) {
+                            return ui.box({ key: "opencode-mission-control-stats-cell-" + w + "-" + row, w: 10, h: 10, radius: 2, opacity: 0 });
+                        }
+                        const key = dayKey(dayNum);
+                        const steps = finite(stepsByDay[key]) || 0;
+                        const level = levelFor(steps);
+                        const label = fmtDate(dayNoonMs(dayNum, offsetSeconds), "monthDay") || key;
+                        return ui.box({
+                            key: "opencode-mission-control-stats-cell-" + w + "-" + row,
+                            w: 10,
+                            h: 10,
+                            radius: 2,
+                            fill: level > 0 ? "accent" : "surface-4",
+                            opacity: levelOpacity[level],
+                            help: label + " · " + fmtNumber(steps) + " " + plural(steps, "step", "steps"),
+                        });
+                    });
+                    return ui.col({ key: "opencode-mission-control-stats-week-" + w, gap: 3 }, cells);
+                });
+                const weekdayLabels = ["M", "T", "W", "T", "F", "S", "S"].map((label, row) =>
+                    ui.text(label, { key: "opencode-mission-control-stats-weekday-" + row, size: 11, color: "text-weak", w: 14, noWrap: true })
+                );
+                const legendCells = [0, 1, 2, 3, 4].map((level) =>
+                    ui.box({
+                        key: "opencode-mission-control-stats-legend-" + level,
+                        w: 10,
+                        h: 10,
+                        radius: 2,
+                        fill: level > 0 ? "accent" : "surface-4",
+                        opacity: levelOpacity[level],
+                    })
+                );
+                const tokens = isRecord(data.tokens) ? data.tokens : null;
+                let totalTokens = 0;
+                if (tokens) {
+                    totalTokens += Math.max(0, finite(tokens.input) || 0);
+                    totalTokens += Math.max(0, finite(tokens.output) || 0);
+                    totalTokens += Math.max(0, finite(tokens.reasoning) || 0);
+                    if (isRecord(tokens.cache)) {
+                        totalTokens += Math.max(0, finite(tokens.cache.read) || 0);
+                        totalTokens += Math.max(0, finite(tokens.cache.write) || 0);
+                    }
+                }
+                const totalText = totalTokens > 0 ? fmtNumber(totalTokens, { notation: "compact", maxFraction: 1 }) || compactTokens(totalTokens) : "—";
+                const statColumn = (key, value, label) =>
+                    ui.col({ key: "opencode-mission-control-stats-stat-" + key, grow: 1, align: "center", gap: 2 }, [
+                        ui.text(value, { key: "opencode-mission-control-stats-stat-" + key + "-value", size: 20, weight: "semibold", color: "text-strong", noWrap: true }),
+                        ui.text(label, { key: "opencode-mission-control-stats-stat-" + key + "-label", size: 12, color: "text-weak", noWrap: true }),
+                    ]);
+                const streak = finite(data.streak);
+                const activeDays = finite(data.activeDays);
+                const sessions = finite(data.sessions);
+                return ui.col(DIALOG_ROOT, [
+                    ui.dialogHeader({
+                        title: "Stats",
+                        description: "opencode / stats",
+                    }),
+                    ui.box(DIALOG_DIVIDER),
+                    ui.col(DIALOG_BODY, [
+                        ui.row({ key: "opencode-mission-control-stats-range", w: "full", align: "center", gap: 8 }, [
+                            ui.text("opencode / stats", { key: "opencode-mission-control-stats-title", size: 13, weight: "semibold", color: "text-strong", noWrap: true }),
+                            ui.col({ key: "opencode-mission-control-stats-range-grow", grow: 1 }),
+                            ui.text("Jan – Dec " + year, { key: "opencode-mission-control-stats-year", size: 12, color: "text-weak", noWrap: true }),
+                        ]),
+                        ui.col({ key: "opencode-mission-control-stats-total", w: "full", align: "center", gap: 2 }, [
+                            ui.text(totalText, { key: "opencode-mission-control-stats-total-value", size: 56, weight: "bold", color: "text-strong", noWrap: true }),
+                            ui.text("TOKENS", { key: "opencode-mission-control-stats-total-label", size: 12, color: "text-weak", noWrap: true }),
+                        ]),
+                        ui.row({ key: "opencode-mission-control-stats-months", w: "full", gap: 3 }, [
+                            ui.box({ key: "opencode-mission-control-stats-months-gutter", w: 14, h: 12 }),
+                            ui.row({ key: "opencode-mission-control-stats-months-row", gap: 3 }, monthLabels),
+                        ]),
+                        ui.row({ key: "opencode-mission-control-stats-grid", w: "full", gap: 3, align: "start" }, [
+                            ui.col({ key: "opencode-mission-control-stats-weekdays", gap: 3 }, weekdayLabels),
+                            ui.row({ key: "opencode-mission-control-stats-weeks", gap: 3 }, weekColumns),
+                        ]),
+                        ui.row({ key: "opencode-mission-control-stats-legend", w: "full", align: "center", gap: 4, justify: "end" }, [
+                            ui.text("less", { key: "opencode-mission-control-stats-legend-less", size: 11, color: "text-weak", noWrap: true }),
+                            ui.row({ key: "opencode-mission-control-stats-legend-cells", gap: 3 }, legendCells),
+                            ui.text("more", { key: "opencode-mission-control-stats-legend-more", size: 11, color: "text-weak", noWrap: true }),
+                        ]),
+                        ui.row({ key: "opencode-mission-control-stats-stats", w: "full", gap: 12 }, [
+                            statColumn("streak", streak !== null ? fmtNumber(streak) : "—", "best streak" + (streak !== null && streak === 1 ? "" : " days")),
+                            statColumn("active", activeDays !== null ? fmtNumber(activeDays) : "—", "active days"),
+                            statColumn("sessions", sessions !== null ? fmtNumber(sessions) : "—", "sessions"),
+                        ]),
+                    ]),
+                    ui.row(DIALOG_FOOTER, [
+                        ui.spacer(),
+                        ui.button({
+                            key: "opencode-mission-control-stats-close",
+                            text: "Close",
+                            variant: "contrast",
+                            onPress: view.Handler(() => Dialog.Close()),
+                        }),
+                    ]),
+                ]);
+            }
+        );
+    }
+
     ctx.AddSlot({
-        id: "draft-mission-control",
+        id: "opencode-mission-control-draft",
         at: "new-session.composer.after",
         order: 100,
         render: (view, props) => renderDashboard(view, props),
     });
 
     ctx.AddSlot({
-        id: "composer-mission-control",
+        id: "opencode-mission-control-composer",
         at: "composer.before",
         order: 100,
         render: (view, props) => renderSessionSlot(view, props),
     });
 
     ctx.AddSlot({
-        id: "home-mission-control",
+        id: "opencode-mission-control-home",
         at: "home.main",
         order: 100,
         render: (view, props) => renderDashboard(view, props),
@@ -3006,14 +4346,35 @@ module.exports = plugin.defineWindow((ctx) => {
         render: (view) => renderSettingsDialog(view),
     });
 
+    ctx.AddDialog({
+        id: MODELS_DIALOG_ID,
+        title: "Models",
+        size: "normal",
+        render: (view) => renderModelsDialog(view),
+    });
+
+    ctx.AddDialog({
+        id: BENCH_DIALOG_ID,
+        title: "Benchmark",
+        size: "normal",
+        render: (view) => renderBenchDialog(view),
+    });
+
+    ctx.AddDialog({
+        id: STATS_DIALOG_ID,
+        title: "Stats",
+        size: "x-large",
+        render: (view) => renderStatsDialog(view),
+    });
+
     ctx.AddSetting({
-        id: "server-connection",
+        id: "opencode-mission-control-server-connection",
         title: "Server connection",
         description: "OpenAI-compatible server URL with a raw API key or an env file at any full path",
         keywords: "mission control openai server url api key env file credentials",
         render: (view) =>
             ui.button({
-                key: "mission-control-settings-configure",
+                key: "opencode-mission-control-settings-configure",
                 text: "Configure…",
                 variant: "outline",
                 size: "small",
