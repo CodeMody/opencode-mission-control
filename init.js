@@ -413,9 +413,12 @@ module.exports = plugin.defineWindow((ctx) => {
     let lastCheckedAt = 0;
     // Last good dashboard resource payloads. While a refetch is in flight
     // the tiles render these instead of their loading placeholders, so a
-    // refresh transitions cleanly to the newest results.
-    let lastStatsPayload = null;
-    let lastVcsCache = null; // { dir, vcs, status }
+    // refresh transitions cleanly to the newest results. Caches are keyed by
+    // the host server identity (and directory for VCS) so a multi-server
+    // render never shows another server's data.
+    let lastStatsPayload = null; // { serverKey, payload }
+    let lastVcsCache = null; // { dir, serverKey, vcs, status }
+    let dashboardServerKey = ""; // server identity of the last dashboard render
     let perfHistory = [];
     let offlineStreak = 0;
     let activeWarningIds = new Set();
@@ -1267,10 +1270,13 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function effectivePollSeconds() {
-        // Back off while the server is unreachable so a dead Basalt is not
-        // hammered at the live interval; reset on the first success.
+        // Back off while the server is unreachable so a dead server is not
+        // hammered at the live interval; reset on the first success. The
+        // configured interval is a floor: backoff never polls faster than
+        // the user asked for.
         if (!readSettings().offlineBackoff || offlineStreak <= 0) return pollSeconds();
-        return Math.min(OFFLINE_BACKOFF_MAX_SECONDS, pollSeconds() * Math.pow(2, Math.min(offlineStreak, 4)));
+        const backedOff = pollSeconds() * Math.pow(2, Math.min(offlineStreak, 4));
+        return Math.max(pollSeconds(), Math.min(OFFLINE_BACKOFF_MAX_SECONDS, backedOff));
     }
 
     function scheduleHealth() {
@@ -1374,18 +1380,26 @@ module.exports = plugin.defineWindow((ctx) => {
             activeWarningIds = new Set();
             registerUnreachable();
         } else {
+            // Record the sample and the warnings BEFORE committing health:
+            // the commit fires changed, and a render must never observe
+            // health without the matching history sample.
+            const recovered = offlineStreak > 0;
             offlineStreak = 0;
-            setHealth(result);
             if (result.state === "online") {
                 recordPerfSample(result);
                 checkWarnings(result);
             } else {
                 activeWarningIds = new Set();
             }
+            setHealth(result);
+            // The next probe was already scheduled from startedAt above; do
+            // not re-arm here or the configured interval would restart after
+            // every request instead of counting from the probe start. The one
+            // exception is the recovery transition: the armed timer was
+            // computed from the offline streak, so re-arm it at the plain
+            // interval instead of waiting out a stale backoff delay.
+            if (recovered) scheduleHealth();
         }
-        // The next probe was already scheduled from startedAt above; do not
-        // re-arm here or the configured interval would restart after every
-        // request instead of counting from the probe start.
     }
 
     function requestHealth() {
@@ -3175,6 +3189,7 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         const dir = resolveDirectory(p, route);
         const serverKey = textOf(p.server);
+        dashboardServerKey = serverKey;
         const model = currentModel();
         const agent = currentAgent();
         const info = modelInfoFor(model);
@@ -3202,30 +3217,48 @@ module.exports = plugin.defineWindow((ctx) => {
 
         // Render last-good payloads while a refetch is in flight instead of
         // flashing "Loading activity…" / "Reading git state…" placeholders.
+        // An errored resource is never masked with stale data, and a cached
+        // payload never crosses host servers or directories.
         const statsPayload = resourceJson(statsRes);
-        if (statsPayload) lastStatsPayload = statsPayload;
-        const displayStatsRes =
-            statsPayload || !lastStatsPayload ? statsRes : { status: "ready", json: lastStatsPayload };
+        if (statsPayload) lastStatsPayload = { serverKey: serverKey, payload: statsPayload };
+        const statsStale =
+            !statsPayload &&
+            lastStatsPayload &&
+            lastStatsPayload.serverKey === serverKey &&
+            (!statsRes || statsRes.status !== "error");
+        const displayStatsRes = statsStale ? { status: "ready", json: lastStatsPayload.payload } : statsRes;
         const vcsPayload = resourceJson(vcsRes);
         const statusPayload = resourceJson(statusRes);
         if (dir !== "") {
-            const prev = lastVcsCache && lastVcsCache.dir === dir ? lastVcsCache : null;
+            const prev =
+                lastVcsCache && lastVcsCache.dir === dir && lastVcsCache.serverKey === serverKey
+                    ? lastVcsCache
+                    : null;
             if (vcsPayload || statusPayload) {
                 lastVcsCache = {
                     dir: dir,
+                    serverKey: serverKey,
                     vcs: vcsPayload || (prev ? prev.vcs : null),
                     status: statusPayload || (prev ? prev.status : null),
                 };
             }
         }
-        const displayVcsRes =
-            vcsPayload || !lastVcsCache || lastVcsCache.dir !== dir || !lastVcsCache.vcs
-                ? vcsRes
-                : { status: "ready", json: lastVcsCache.vcs };
-        const displayStatusRes =
-            statusPayload || !lastVcsCache || lastVcsCache.dir !== dir || !lastVcsCache.status
-                ? statusRes
-                : { status: "ready", json: lastVcsCache.status };
+        const vcsStale =
+            !vcsPayload &&
+            lastVcsCache &&
+            lastVcsCache.dir === dir &&
+            lastVcsCache.serverKey === serverKey &&
+            !!lastVcsCache.vcs &&
+            (!vcsRes || vcsRes.status !== "error");
+        const displayVcsRes = vcsStale ? { status: "ready", json: lastVcsCache.vcs } : vcsRes;
+        const statusStale =
+            !statusPayload &&
+            lastVcsCache &&
+            lastVcsCache.dir === dir &&
+            lastVcsCache.serverKey === serverKey &&
+            !!lastVcsCache.status &&
+            (!statusRes || statusRes.status !== "error");
+        const displayStatusRes = statusStale ? { status: "ready", json: lastVcsCache.status } : statusRes;
 
         const modelKey = model
             ? textOf(model.providerId) +
@@ -3259,7 +3292,7 @@ module.exports = plugin.defineWindow((ctx) => {
             agent,
         ].join("|");
 
-        return view.Memo("mission-control", version, () => {
+        return view.Memo("opencode-mission-control-dashboard", version, () => {
             try {
                 return buildDashboardBody(view, dir, model, agent, info, endpoint, displayStatsRes, displayVcsRes, displayStatusRes);
             } catch (err) {
@@ -3541,7 +3574,7 @@ module.exports = plugin.defineWindow((ctx) => {
         return view.Memo("opencode-mission-control-models", String(changed.Version()) + "|" + (isRecord(health) && typeof health.key === "string" ? health.key : ""), () => {
             const details = Array.isArray(health.modelDetails) ? health.modelDetails : [];
             const loadedSet = new Set(Array.isArray(health.loadedNames) ? health.loadedNames : []);
-            const rows = details.map((d) => {
+            const rows = details.map((d, rowIndex) => {
                 const statusText = textOf(d.status).toLowerCase();
                 const isLoaded = loadedSet.has(d.id) || statusText === "loaded";
                 const parts = [];
@@ -3553,7 +3586,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (finite(d.parkedMib) !== null && finite(d.parkedMib) > 0) parts.push(trimNumber(finite(d.parkedMib) / 1024) + " GB parked");
                 if (d.asleep === true) parts.push("asleep");
                 if (d.vision === true) parts.push("vision");
-                const rowKey = "opencode-mission-control-model-row-" + d.id;
+                // Index-based keys: server-provided model ids can collide when
+                // concatenated into keys (id "foo" + "-name" vs id "foo-name");
+                // ids are rendered as text only.
+                const rowKey = "opencode-mission-control-model-row-" + rowIndex;
                 const head = [
                     ui.text(d.id, { key: rowKey + "-name", size: 12.5, weight: "semibold", color: "text-strong", noWrap: true, truncate: true, shrink: true }),
                     ui.col({ key: rowKey + "-grow", grow: 1 }),
@@ -3609,7 +3645,7 @@ module.exports = plugin.defineWindow((ctx) => {
     function renderStatsDialog(view) {
         return view.Memo(
             "opencode-mission-control-stats",
-            String(tick.Version()) + "|" + themeId() + "|" + localeId(),
+            String(tick.Version()) + "|" + themeId() + "|" + localeId() + "|" + dashboardServerKey,
             () => {
                 let offsetSeconds = 0;
                 try {
@@ -3622,7 +3658,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 const localDate = new Date(now + offsetSeconds * 1000);
                 const year = localDate.getUTCFullYear();
                 const todayNum = localDayNumber(now, offsetSeconds);
-                const statsRes = safeResource(STATS_PATH, String(tick.Version()), "");
+                const statsRes = safeResource(STATS_PATH, String(tick.Version()), dashboardServerKey);
                 const payload = resourceJson(statsRes);
                 const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
                 if (!data) {
@@ -3667,7 +3703,10 @@ module.exports = plugin.defineWindow((ctx) => {
                     const week = [];
                     for (let row = 0; row < 7; row += 1) {
                         const dayNum = start + row;
-                        week.push(dayNum >= firstDay && dayNum <= dec31 ? dayNum : null);
+                        // Days before Jan 1 belong to the previous year's
+                        // December; they align the Monday-first grid but must
+                        // not render as current-year cells.
+                        week.push(dayNum >= jan1 && dayNum <= dec31 ? dayNum : null);
                     }
                     weeks.push(week);
                 }
