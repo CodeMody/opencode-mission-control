@@ -679,6 +679,12 @@ async function main() {
     assert.strictEqual(test.parseServerUrl("http://127.0.0.1:abc/v1"), null);
     assert.strictEqual(test.parseServerUrl("http://127.0.0.1\\@evil.test/v1"), null);
     assert.strictEqual(test.parseServerUrl("http://127.0.0.1/../v1"), null);
+    // Regression (Mistral review): link-local is IPv6-literals only, and
+    // leading-zero IPv4 components are octal, not private.
+    assert.strictEqual(test.parseServerUrl("http://fe80.example.com/v1"), null);
+    assert.strictEqual(test.parseServerUrl("http://010.010.010.010/v1"), null);
+    assert.strictEqual(test.parseServerUrl("http://[fe80::1]:8080/v1") !== null, true);
+    assert.strictEqual(test.parseServerUrl("http://[febf::1]:8080/v1") !== null, true);
     assert(cleanEndpoint !== null);
     assert.strictEqual(cleanEndpoint.host, "example.test:8080");
     assert(!cleanEndpoint.raw.includes("@"));

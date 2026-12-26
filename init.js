@@ -334,9 +334,19 @@ function isLoopbackOrPrivateHost(host) {
     const h = textOf(host).toLowerCase();
     if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true;
     if (h === "::1") return true;
-    if (h.startsWith("fe8") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb")) return true;
+    // Link-local only for actual IPv6 literals: a hostname such as
+    // fe80.example.com must never be treated as an address.
+    if (h.indexOf(":") >= 0 && /^[0-9a-f:]+$/.test(h)) {
+        const first = /^([0-9a-f]{1,4}):/.exec(h);
+        if (first) {
+            const value = parseInt(first[1], 16);
+            if (value >= 0xfe80 && value <= 0xfebf) return true;
+        }
+    }
     const parts = h.split(".");
-    if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p))) {
+    // Reject leading-zero IPv4 components: URL parsers read them as octal
+    // (010 -> 8), so 010.010.010.010 is not 10.10.10.10.
+    if (parts.length === 4 && parts.every((p) => /^(0|[1-9]\d{0,2})$/.test(p))) {
         const nums = parts.map(Number);
         if (nums.some((n) => n > 255)) return false;
         const [a, b] = nums;
@@ -373,6 +383,9 @@ function parseAuthority(authority) {
         }
     }
     if (host === "") return null;
+    // Non-canonical IPv4 (leading zeros are read as octal by URL parsers)
+    // is rejected outright rather than reinterpreted.
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(host) && host.split(".").some((p) => p.length > 1 && p.charAt(0) === "0")) return null;
     if (port !== "") {
         if (!/^\d+$/.test(port)) return null;
         const n = Number(port);
