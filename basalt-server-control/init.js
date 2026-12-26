@@ -96,6 +96,69 @@ function normalizeBaseUrl(raw) {
     return value.replace(/\/chat\/completions$/i, "");
 }
 
+// True when the host is loopback, RFC 1918 private, link-local, an mDNS
+// (.local) name, or localhost. Plain http is only acceptable for such hosts:
+// credentials must never cross a public network unencrypted.
+function isLoopbackOrPrivateHost(host) {
+    const h = textOf(host).toLowerCase();
+    if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true;
+    if (h === "::1") return true;
+    if (h.startsWith("fe8") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb")) return true;
+    const parts = h.split(".");
+    if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p))) {
+        const nums = parts.map(Number);
+        if (nums.some((n) => n > 255)) return false;
+        const [a, b] = nums;
+        if (a === 10 || a === 127) return true;
+        if (a === 172 && b >= 16 && b <= 31) return true;
+        if (a === 192 && b === 168) return true;
+        if (a === 169 && b === 254) return true;
+    }
+    return false;
+}
+
+// Validates an authority (host[:port] or [ipv6][:port]) strictly: no userinfo,
+// no backslashes or control characters, numeric port in 1..65535, non-empty host.
+function parseAuthority(authority) {
+    if (typeof authority !== "string" || authority === "") return null;
+    if (authority.indexOf("@") >= 0) return null;
+    if (/[\\\u0000-\u001f\u007f]/.test(authority)) return null;
+    let host = authority;
+    let port = "";
+    if (host.charAt(0) === "[") {
+        const close = host.indexOf("]");
+        if (close < 0) return null;
+        const rest = authority.slice(close + 1);
+        host = host.slice(1, close);
+        if (rest !== "") {
+            if (rest.charAt(0) !== ":") return null;
+            port = rest.slice(1);
+        }
+    } else {
+        const colon = host.lastIndexOf(":");
+        if (colon >= 0) {
+            port = host.slice(colon + 1);
+            host = host.slice(0, colon);
+        }
+    }
+    if (host === "") return null;
+    if (port !== "") {
+        if (!/^\d+$/.test(port)) return null;
+        const n = Number(port);
+        if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+    }
+    return { host: host, port: port };
+}
+
+function urlHasUserinfo(raw) {
+    const normalized = normalizeBaseUrl(raw);
+    if (normalized === "") return false;
+    const match = /^https?:\/\/([^\/?#\s]*)/i.exec(normalized);
+    return match !== null && match[1].indexOf("@") >= 0;
+}
+
+// URLs with userinfo (user[:password]@host) are rejected: credentials must never
+// be persisted or probed. Plain http is accepted only for loopback/private hosts.
 function parseServerUrl(raw) {
     const normalized = normalizeBaseUrl(raw);
     if (normalized === "") return null;
@@ -103,29 +166,59 @@ function parseServerUrl(raw) {
     if (!match) return null;
     const scheme = match[1].toLowerCase();
     const authority = match[2];
-    // Credentials must never be embedded in the URL: reject userinfo instead
-    // of hiding it from the display host (matches Mission Control's policy).
-    if (authority.indexOf("@") >= 0) return null;
-    const displayHost = authority;
+    const parsed = parseAuthority(authority);
+    if (!parsed) return null;
+    if (scheme === "http" && !isLoopbackOrPrivateHost(parsed.host)) return null;
     let path = match[3] || "";
     while (path.length > 1 && path.charAt(path.length - 1) === "/") path = path.slice(0, -1);
     path = path.replace(/\/chat\/completions$/i, "");
     if (path === "/") path = "";
+    if (path.split("/").some((segment) => segment === "..")) return null;
     const base = scheme + "://" + authority + path;
     const origin = scheme + "://" + authority;
     const apiRoot = path === "" || path === "/" ? base + "/v1" : base;
     const modelsUrl = /\/models$/i.test(apiRoot) ? apiRoot : apiRoot + "/models";
-    return { raw: normalized, base: base, host: displayHost, origin: origin, apiUrl: apiRoot, modelsUrl: modelsUrl, healthUrl: origin + "/health" };
+    return { raw: normalized, base: base, host: authority, origin: origin, apiUrl: apiRoot, modelsUrl: modelsUrl, healthUrl: origin + "/health" };
 }
 
 function serverUrlError(raw) {
     const text = textOf(raw).trim();
     if (text === "") return "Enter the server URL, for example http://127.0.0.1:8080/v1";
     if (/\s/.test(text)) return "The URL cannot contain spaces";
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\/?#\s]*@/.test(text)) {
-        return "The server URL cannot contain a username or password";
+    if (urlHasUserinfo(text)) return "The server URL cannot contain a username or password";
+    if (parseServerUrl(text) !== null) return "";
+    const schemeMatch = /^http:\/\/([^\/?#\s]+)/i.exec(normalizeBaseUrl(text));
+    if (schemeMatch && parseAuthority(schemeMatch[1]) && !isLoopbackOrPrivateHost(parseAuthority(schemeMatch[1]).host)) {
+        return "Use https:// for servers outside your local network; plain http is only allowed for loopback and private addresses";
     }
-    if (parseServerUrl(text) === null) return "Use an http:// or https:// URL, for example http://127.0.0.1:8080/v1";
+    return "Use an http:// or https:// URL, for example http://127.0.0.1:8080/v1";
+}
+
+// Launch/stop commands are spawned detached. Locally, batch files go through
+// `cmd.exe start`, so the command text must not smuggle extra commands: no
+// shell metacharacters or control characters anywhere, and the program must
+// be an absolute path so a bare name can never resolve through a hijacked
+// PATH. Remotely the command travels as a single ssh argument and is parsed
+// by the remote shell, so only control characters other than tab/newline
+// are rejected there.
+function commandError(command, remote) {
+    const text = textOf(command).trim();
+    if (text === "") return "The command is empty";
+    if (remote) {
+        if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
+            return "The remote command cannot contain control characters";
+        }
+        return "";
+    }
+    if (/[\u0000-\u001f\u007f&|<>^]/.test(text)) {
+        return "The command cannot contain shell metacharacters (& | < > ^) or control characters";
+    }
+    const tokens = splitCommand(text);
+    if (tokens.length === 0) return "The command is empty";
+    const program = tokens[0];
+    if (!/^[A-Za-z]:[\\/]/.test(program) && !program.startsWith("\\\\") && !program.startsWith("/")) {
+        return "The command program must be an absolute path (for example D:\\Basalt\\launchers\\start-basalt-all.cmd)";
+    }
     return "";
 }
 
@@ -229,7 +322,13 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function saveSettings() {
         const rawUrl = urlEditor.Text();
-        if (serverUrlError(rawUrl) !== "" || sshTargetError(sshTargetEditor.Text()) !== "") { dialogChanged.Fire(); return false; }
+        const remote = sshTargetEditor.Text().trim() !== "";
+        if (serverUrlError(rawUrl) !== "" || sshTargetError(sshTargetEditor.Text()) !== "" ||
+            commandError(launchEditor.Text(), remote) !== "" ||
+            (closeEditor.Text().trim() !== "" && commandError(closeEditor.Text(), remote) !== "")) {
+            dialogChanged.Fire();
+            return false;
+        }
         const next = {
             url: normalizeBaseUrl(rawUrl),
             apiKey: apiKeyEditor.Text().trim(),
@@ -382,7 +481,9 @@ module.exports = plugin.defineWindow((ctx) => {
     // host. Locally, batch files go through `start` so they get their own
     // console window and other programs run directly.
     function commandSpec(command, remote) {
-        if (remote !== null) {
+        const isRemote = remote !== null && remote !== undefined;
+        if (commandError(command, isRemote) !== "") return null;
+        if (isRemote) {
             const args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=" + SSH_CONNECT_TIMEOUT_SECONDS];
             if (remote.keyPath !== "") args.push("-i", remote.keyPath);
             args.push(remote.target, command);
@@ -406,7 +507,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const remote = remoteMode(s);
         const built = commandSpec(command, remote);
         if (!built) {
-            Toast.Error("Could not start server", "The launch command is empty");
+            Toast.Error("Could not start server", commandError(command, remote !== null));
             requestHealth();
             return;
         }
@@ -452,7 +553,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const remote = remoteMode(s);
         const built = commandSpec(command, remote);
         if (!built) {
-            Toast.Error("Could not stop server", "The close command is empty");
+            Toast.Error("Could not stop server", commandError(command, remote !== null));
             requestHealth();
             return;
         }
@@ -605,6 +706,8 @@ module.exports = plugin.defineWindow((ctx) => {
             const targetErr = sshTargetError(sshTargetEditor.Text());
             const remoteActive = sshTargetEditor.Text().trim() !== "";
             const remoteLabel = sshTargetEditor.Text().trim();
+            const launchErr = commandError(launchEditor.Text(), remoteActive);
+            const closeErr = closeEditor.Text().trim() === "" ? "" : commandError(closeEditor.Text(), remoteActive);
             return ui.col(DIALOG_ROOT, [
                 ui.dialogHeader({
                     title: "Basalt Server Control",
@@ -685,10 +788,12 @@ module.exports = plugin.defineWindow((ctx) => {
                             mono: true,
                             icon: "terminal",
                             placeholder: remoteActive ? "start-basalt-all" : "C:\\path\\to\\start-server.cmd",
+                            invalid: launchErr !== "",
                         }),
-                        remoteActive
+                        launchErr !== "" ? launchErr : remoteActive
                             ? "Runs on " + remoteLabel + " through SSH when you click Start server. It should start the server and return (service or backgrounded) so the SSH session does not stay open."
-                            : "Runs when you click Start server while it is offline. .cmd and .bat files open in their own window."
+                            : "Runs when you click Start server while it is offline. .cmd and .bat files open in their own window. Absolute path required; no shell metacharacters.",
+                        launchErr !== ""
                     ),
                     fieldGroup(
                         "CLOSE COMMAND",
@@ -701,10 +806,12 @@ module.exports = plugin.defineWindow((ctx) => {
                             mono: true,
                             icon: "stop",
                             placeholder: remoteActive ? "stop-basalt" : "C:\\path\\to\\stop-server.cmd",
+                            invalid: closeErr !== "",
                         }),
-                        remoteActive
+                        closeErr !== "" ? closeErr : remoteActive
                             ? "Runs on " + remoteLabel + " through SSH from the stop button while the server is up. Leave empty to disable stopping."
-                            : "Runs from the stop button while the server is up. .cmd and .bat files open in their own window. Leave empty to disable stopping."
+                            : "Runs from the stop button while the server is up. .cmd and .bat files open in their own window. Leave empty to disable stopping.",
+                        closeErr !== ""
                     ),
                 ]),
                 ui.row(DIALOG_FOOTER, [
@@ -719,7 +826,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         key: "basalt-server-control-settings-save",
                         text: "Save",
                         variant: "contrast",
-                        disabled: err !== "" || targetErr !== "",
+                        disabled: err !== "" || targetErr !== "" || launchErr !== "" || closeErr !== "",
                         onPress: view.Handler(() => { saveSettings(); }),
                     }),
                 ]),

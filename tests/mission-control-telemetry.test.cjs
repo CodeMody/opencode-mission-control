@@ -230,7 +230,7 @@ function authorization(request) {
 async function main() {
     const harness = loadPlugin();
     const { test } = harness;
-    const endpoint = test.parseServerUrl("http://example.test/v1");
+    const endpoint = test.parseServerUrl("https://example.test/v1");
     assert(endpoint, "server URL should parse");
 
     // Update interval is user-controlled, defaults to near real-time on
@@ -630,6 +630,17 @@ async function main() {
     assert.strictEqual(boundedSpec.program, "head");
     assert.deepStrictEqual(boundedSpec.args, ["-c", String(envCap + 1), outside]);
 
+    // Security: an oversized workspace read is rejected too, not just the
+    // process fallback (the read cap applies to every env-file source).
+    harness.setWorkspace(async () => ({ text: "API_KEY=synthetic-huge\n" + "z".repeat(envCap), error: "" }));
+    const hugeWorkspace = await test.resolveApiKey({
+        apiKey: "synthetic-raw-key",
+        envFile: "secrets.env",
+        envKey: "API_KEY",
+    });
+    assert.strictEqual(hugeWorkspace.value, "");
+    assert(hugeWorkspace.error.includes("too large"));
+
     // Regression: URL userinfo is rejected before persistence and presentation.
     assert.strictEqual(test.parseServerUrl("http://user:pass@example.test/v1"), null);
     assert.strictEqual(test.parseServerUrl("https://user@example.test"), null);
@@ -641,9 +652,25 @@ async function main() {
         test.serverUrlError("user:pass@example.test/v1"),
         "The server URL cannot contain a username or password"
     );
-    assert.strictEqual(test.serverUrlError("http://example.test/v1"), "");
-    assert.strictEqual(test.serverUrlError("http://example.test:8080/v1"), "");
-    const cleanEndpoint = test.parseServerUrl("http://example.test:8080/v1");
+    assert.strictEqual(test.serverUrlError("https://example.test/v1"), "");
+    assert.strictEqual(test.serverUrlError("https://example.test:8080/v1"), "");
+    const cleanEndpoint = test.parseServerUrl("https://example.test:8080/v1");
+
+    // Security: plain http is only allowed for loopback/private hosts so the
+    // API key and telemetry never cross a public network unencrypted.
+    assert.strictEqual(test.parseServerUrl("http://example.test/v1"), null);
+    assert.strictEqual(test.parseServerUrl("http://8.8.8.8/v1"), null);
+    assert.strictEqual(test.parseServerUrl("http://127.0.0.1:8080/v1") !== null, true);
+    assert.strictEqual(test.parseServerUrl("http://192.168.1.10:8080/v1") !== null, true);
+    assert.strictEqual(test.parseServerUrl("http://[::1]:8080/v1") !== null, true);
+    assert.strictEqual(test.parseServerUrl("http://server.local:8080/v1") !== null, true);
+    assert.strictEqual(test.parseServerUrl("http://172.32.0.1/v1"), null);
+    assert(/https/.test(test.serverUrlError("http://example.test/v1")));
+    // Security: malformed authorities and dot-dot paths are rejected.
+    assert.strictEqual(test.parseServerUrl("http://127.0.0.1:99999/v1"), null);
+    assert.strictEqual(test.parseServerUrl("http://127.0.0.1:abc/v1"), null);
+    assert.strictEqual(test.parseServerUrl("http://127.0.0.1\\@evil.test/v1"), null);
+    assert.strictEqual(test.parseServerUrl("http://127.0.0.1/../v1"), null);
     assert(cleanEndpoint !== null);
     assert.strictEqual(cleanEndpoint.host, "example.test:8080");
     assert(!cleanEndpoint.raw.includes("@"));

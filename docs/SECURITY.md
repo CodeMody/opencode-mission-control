@@ -59,6 +59,13 @@ reads, and never logs or renders secrets.
   validation time ("The server URL cannot contain a username or password") and
   at parse time (`parseServerUrl` returns `null`). Credentials must never be
   persisted, probed, or shown in status help.
+- **Plain `http://` is accepted only for loopback and private hosts**
+  (localhost, `127.0.0.0/8`, `::1`, RFC 1918 ranges, link-local, and `.local`
+  mDNS names). Any other host must use `https://`, so the API key and
+  telemetry are never sent in cleartext over a public network.
+- The authority is validated strictly: no backslashes or control characters,
+  a non-empty host, and a numeric port in `1..65535`. `..` path segments are
+  rejected.
 - Trailing slashes and a trailing `/chat/completions` are stripped; an empty
   path is treated as `/v1`.
 
@@ -79,7 +86,12 @@ reads, and never logs or renders secrets.
 - Output is capped at 1 MiB (`ENV_FILE_MAX_CHARS`). On Linux/macOS the reader
   is `head -c <limit+1> <path>` so the child itself stops at the cap; on
   Windows the PowerShell reader streams in chunks and stops at the same cap.
-  The returned stdout is length-checked again before use.
+  The returned stdout is length-checked again before use. Workspace
+  (`ReadFileAsync`) reads are length-checked against the same cap before
+  their text is accepted.
+- The `head`/`powershell.exe` programs are resolved through the host's PATH.
+  PATH manipulation requires local code-execution privilege already; the
+  plugin never interpolates user input into a command string.
 - The file path is passed as a command argument (Linux/macOS) or through the
   child environment variable `MISSION_CONTROL_ENV_FILE` (Windows) — never
   interpolated into a command string, so there is no shell-injection surface.
@@ -118,11 +130,40 @@ Telemetry endpoints are enrichment only: their failures are swallowed and
 never change the health verdict. No data is collected, reported, or sent
 anywhere else.
 
+Text response bodies are capped at 8 MiB (`RESPONSE_TEXT_MAX_CHARS`) before
+JSON parsing; oversized bodies are ignored as if the endpoint had failed.
+
+The only outbound writes are user-initiated and scoped to the configured
+server: `POST /v1/load` / `POST /v1/unload` from the All models dialog and
+`/v1/chat/completions` benchmark requests from the Benchmark dialog. Both
+carry the resolved API key only when one exists, and only to the configured
+endpoint.
+
 ## Process scope
 
 The only process usage is the env-file reader described above (a bounded
 `head`/PowerShell file read). The plugin does not spawn shells, does not
 execute file contents, and does not run any other commands.
+
+## Basalt Server Control companion plugin
+
+`basalt-server-control/` is a separate plugin that starts and stops the
+server. Its security rules mirror the above:
+
+- The same URL validation applies: userinfo is rejected at parse time
+  (previously only hidden from display), and plain `http://` is limited to
+  loopback/private hosts.
+- Launch and stop commands are validated before saving or spawning: no shell
+  metacharacters (`& | < > ^`) or control characters anywhere in the command
+  text, and the program must be an absolute path (drive/UNC on Windows, `/`
+  on POSIX) so a bare name can never resolve through a hijacked PATH. Batch
+  files run through `cmd.exe /d /s /c start "" <program> <args>` with the
+  tokenized arguments passed as an array; other programs run directly,
+  detached.
+- The API key field is masked, and probes send the key only to the
+  configured server's `/models` endpoint.
+
+Covered by `basalt-server-control/tests/security.test.cjs`.
 
 ## Repository hygiene
 

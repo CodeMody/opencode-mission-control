@@ -200,15 +200,17 @@ the draft route and in sessions: **Start** while the server is offline,
 **Stop** while it is online (with Starting/Stopping states). Its settings
 dialog makes the server URL, API key, launch command (default
 `D:\Basalt\launchers\start-basalt-all.cmd`), and close command (default
-`D:\Basalt\stop-basalt.cmd`) editable at runtime. An optional **SSH target**
-(`user@host`, plus an optional identity file) makes those commands run on a
-remote machine through `ssh` — for a server you would otherwise start by
-logging into another PC — using key-based auth with `BatchMode` and
-`ConnectTimeout` so a detached launch can never hang on a prompt. It declares
-the `network` and `process` capabilities and its own `settings` store.
-Install it by copying the folder into `~/.config/opencode/plugins/` like any
-other plugin; it is independent of Mission Control and can be used on its
-own.
+`D:\Basalt\stop-basalt.cmd`) editable at runtime. Launch/close commands are
+validated before saving or spawning: locally an absolute program path is
+required and no shell metacharacters (`& | < > ^`) or control characters are
+allowed. An optional **SSH target** (`user@host`, plus an optional identity
+file) makes those commands run on a remote machine through `ssh` — for a
+server you would otherwise start by logging into another PC — using key-based
+auth with `BatchMode` and `ConnectTimeout` so a detached launch can never hang
+on a prompt. It declares the `network` and `process` capabilities and its own
+`settings` store. Install it by copying the folder into
+`~/.config/opencode/plugins/` like any other plugin; it is independent of
+Mission Control and can be used on its own.
 
 ## Installation
 
@@ -270,6 +272,11 @@ immediately.
 
 - Must be an `http://` or `https://` URL; a missing scheme is prepended as
   `http://`. Spaces are rejected.
+- Plain `http://` is only allowed for loopback and private addresses
+  (localhost, `127.0.0.0/8`, RFC 1918, link-local, `.local`); any other host
+  must use `https://` so the API key is never sent in cleartext over a public
+  network. The authority is validated strictly (no backslashes, control
+  characters, or ports outside `1–65535`).
 - URLs containing userinfo (`user:password@host`) are **rejected** —
   credentials must never be embedded in the URL.
 - Trailing slashes and a trailing `/chat/completions` are stripped. An empty

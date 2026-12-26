@@ -33,6 +33,9 @@ const DAY_MS = 86400000;
 const BAR_MAX_HEIGHT = 17;
 const ENV_FILE_PROCESS_TIMEOUT_SECONDS = 5;
 const ENV_FILE_MAX_CHARS = 1024 * 1024;
+// Server responses are telemetry, not data stores: never parse an unbounded
+// body. Oversized text bodies are ignored as if the endpoint failed.
+const RESPONSE_TEXT_MAX_CHARS = 8 * 1024 * 1024;
 
 const ROOT = Object.freeze({ w: "full", gap: 9, role: "region", label: "Mission Control" });
 const HEADER = Object.freeze({ w: "full", align: "center", justify: "between", gap: 10 });
@@ -324,9 +327,65 @@ function urlHasUserinfo(raw) {
     return match !== null && match[1].indexOf("@") >= 0;
 }
 
+// True when the host is loopback, RFC 1918 private, link-local, an mDNS
+// (.local) name, or localhost. Plain http is only acceptable for such hosts:
+// credentials and telemetry must never cross a public network unencrypted.
+function isLoopbackOrPrivateHost(host) {
+    const h = textOf(host).toLowerCase();
+    if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true;
+    if (h === "::1") return true;
+    if (h.startsWith("fe8") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb")) return true;
+    const parts = h.split(".");
+    if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p))) {
+        const nums = parts.map(Number);
+        if (nums.some((n) => n > 255)) return false;
+        const [a, b] = nums;
+        if (a === 10 || a === 127) return true;
+        if (a === 172 && b >= 16 && b <= 31) return true;
+        if (a === 192 && b === 168) return true;
+        if (a === 169 && b === 254) return true;
+    }
+    return false;
+}
+
+// Validates an authority (host[:port] or [ipv6][:port]) strictly: no userinfo,
+// no backslashes or control characters, numeric port in 1..65535, non-empty host.
+function parseAuthority(authority) {
+    if (typeof authority !== "string" || authority === "") return null;
+    if (authority.indexOf("@") >= 0) return null;
+    if (/[\\\u0000-\u001f\u007f]/.test(authority)) return null;
+    let host = authority;
+    let port = "";
+    if (host.charAt(0) === "[") {
+        const close = host.indexOf("]");
+        if (close < 0) return null;
+        const rest = authority.slice(close + 1);
+        host = host.slice(1, close);
+        if (rest !== "") {
+            if (rest.charAt(0) !== ":") return null;
+            port = rest.slice(1);
+        }
+    } else {
+        const colon = host.lastIndexOf(":");
+        if (colon >= 0) {
+            port = host.slice(colon + 1);
+            host = host.slice(0, colon);
+        }
+    }
+    if (host === "") return null;
+    if (port !== "") {
+        if (!/^\d+$/.test(port)) return null;
+        const n = Number(port);
+        if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+    }
+    return { host: host, port: port };
+}
+
 // Parses an OpenAI-compatible base URL. An empty path is treated as /v1 for /models probing.
 // URLs with userinfo (user[:password]@host) are rejected: credentials must never be
-// persisted, probed, or shown in status help.
+// persisted, probed, or shown in status help. Plain http is accepted only for
+// loopback/private hosts; anything else must use https so the API key and
+// telemetry are never sent in cleartext over a public network.
 function parseServerUrl(raw) {
     const normalized = normalizeBaseUrl(raw);
     if (normalized === "") return null;
@@ -334,12 +393,15 @@ function parseServerUrl(raw) {
     if (!match) return null;
     const scheme = match[1].toLowerCase();
     const authority = match[2];
-    if (authority.indexOf("@") >= 0) return null;
+    const parsed = parseAuthority(authority);
+    if (!parsed) return null;
+    if (scheme === "http" && !isLoopbackOrPrivateHost(parsed.host)) return null;
     const displayHost = authority;
     let path = match[3] || "";
     while (path.length > 1 && path.charAt(path.length - 1) === "/") path = path.slice(0, -1);
     path = path.replace(/\/chat\/completions$/i, "");
     if (path === "/") path = "";
+    if (path.split("/").some((segment) => segment === "..")) return null;
     const base = scheme + "://" + authority + path;
     const origin = scheme + "://" + authority;
     const apiRoot = path === "" || path === "/" ? base + "/v1" : base;
@@ -367,10 +429,14 @@ function serverUrlError(raw) {
     if (text === "") return "Enter the server URL, for example http://127.0.0.1:8080/v1";
     if (/\s/.test(text)) return "The URL cannot contain spaces";
     if (urlHasUserinfo(text)) return "The server URL cannot contain a username or password";
-    if (parseServerUrl(text) === null) {
-        return "Use an http:// or https:// URL, for example http://127.0.0.1:8080/v1";
+    const endpoint = parseServerUrl(text);
+    if (endpoint !== null) return "";
+    // Give a specific reason when the only problem is plain http to a public host.
+    const schemeMatch = /^http:\/\/([^\/?#\s]+)/i.exec(normalizeBaseUrl(text));
+    if (schemeMatch && parseAuthority(schemeMatch[1]) && !isLoopbackOrPrivateHost(parseAuthority(schemeMatch[1]).host)) {
+        return "Use https:// for servers outside your local network; plain http is only allowed for loopback and private addresses";
     }
-    return "";
+    return "Use an http:// or https:// URL, for example http://127.0.0.1:8080/v1";
 }
 
 function envKeyError(raw) {
@@ -734,6 +800,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!res) return null;
         if (res.json !== undefined && res.json !== null) return res.json;
         if (typeof res.text === "string" && res.text !== "") {
+            if (res.text.length > RESPONSE_TEXT_MAX_CHARS) return null;
             try {
                 return JSON.parse(res.text);
             } catch (err) {
@@ -1261,6 +1328,9 @@ module.exports = plugin.defineWindow((ctx) => {
                 // Any result.error is a failure, even when text is present; fall through
                 // to the bounded process reader instead of accepting a denied read.
                 if (result && typeof result.text === "string" && !result.error) {
+                    if (result.text.length > ENV_FILE_MAX_CHARS) {
+                        return { text: "", error: "Env file is too large to read: " + path };
+                    }
                     return { text: result.text, error: "" };
                 }
             } catch (err) {
@@ -1272,6 +1342,9 @@ module.exports = plugin.defineWindow((ctx) => {
             const result = await Workspace.ReadFileAsync(path);
             if (!result || typeof result.text !== "string" || result.error) {
                 return { text: "", error: "Could not read env file " + path };
+            }
+            if (result.text.length > ENV_FILE_MAX_CHARS) {
+                return { text: "", error: "Env file is too large to read: " + path };
             }
             return { text: result.text, error: "" };
         } catch (err) {
