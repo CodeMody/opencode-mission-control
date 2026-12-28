@@ -95,6 +95,12 @@ function loadPlugin() {
         runBench,
         getLoadState: () => loadState,
         getBenchState: () => benchState,
+        // Basalt update-check hooks: semver compare + GitHub latest-release check.
+        parseSemverVersion,
+        compareSemverVersions,
+        checkForBasaltUpdate,
+        updateInstallPrompt,
+        getUpdateState: () => updateState,
     };
 ` + source.slice(closing);
 
@@ -1205,6 +1211,34 @@ async function main() {
     test.serverStore.Set({ ...test.readSettings(), apiKey: "synthetic-stale-key" });
     const fromKeyring = await test.resolveApiKey(test.readSettings());
     assert.deepStrictEqual(fromKeyring, { value: "synthetic-keyring-key", error: "" });
+
+    // Basalt update check: semver parsing/comparison and the read-only
+    // GitHub latest-release query (no install is ever attempted).
+    assert.deepStrictEqual(test.parseSemverVersion("v0.10.0 (abc123)"), [0, 10, 0]);
+    assert.strictEqual(test.parseSemverVersion("engine-1"), null);
+    assert.strictEqual(test.compareSemverVersions([0, 10, 0], [0, 9, 9]), 1);
+    assert.strictEqual(test.compareSemverVersions([0, 10, 0], [0, 10, 0]), 0);
+    test.setHealth({ state: "online", engineVersion: "0.9.0" });
+    harness.setHttp(async (request) =>
+        request.url.includes("api.github.com")
+            ? response({ tag_name: "v0.10.0", name: "Basalt 0.10.0", body: "- faster prefill\n- fixed KV eviction", html_url: "https://github.com/jesdga95/basalt/releases/tag/v0.10.0", published_at: "2026-12-20T00:00:00Z" })
+            : response({}, 404)
+    );
+    await test.checkForBasaltUpdate();
+    const update = test.getUpdateState();
+    assert.strictEqual(update.checking, false);
+    assert.strictEqual(update.error, "");
+    assert.strictEqual(update.currentVersion, "0.9.0");
+    assert.strictEqual(update.currentKnown, true);
+    assert.strictEqual(update.updateAvailable, true);
+    assert.strictEqual(update.release.tag, "v0.10.0");
+    assert(update.release.body.includes("faster prefill"), "changelog body is kept for the dialog");
+    assert(test.updateInstallPrompt(update.release, update.currentVersion).includes("v0.10.0"));
+    // Offline: the check is refused without touching the network.
+    test.setHealth({ state: "offline" });
+    harness.resetRequests();
+    await test.checkForBasaltUpdate();
+    assert.strictEqual(harness.requests.length, 0, "offline update check makes no request");
 
     console.log("Mission Control telemetry mocked validation passed: " + pluginPath);
 }

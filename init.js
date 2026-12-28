@@ -11,6 +11,11 @@ const SETTINGS_DIALOG_ID = "opencode-mission-control-settings";
 const MODELS_DIALOG_ID = "opencode-mission-control-models";
 const BENCH_DIALOG_ID = "opencode-mission-control-bench";
 const STATS_DIALOG_ID = "opencode-mission-control-stats";
+const UPDATES_DIALOG_ID = "opencode-mission-control-updates";
+// Basalt updates are GitHub release archives; the server itself has no
+// self-update endpoint. The check is a read-only GET of the latest release.
+const BASALT_RELEASES_URL = "https://api.github.com/repos/jesdga95/basalt/releases/latest";
+const UPDATE_CHECK_TIMEOUT_SECONDS = 10;
 const BENCH_HISTORY_MAX = 12;
 const LOAD_TIMEOUT_SECONDS = 180;
 const BENCH_TIMEOUT_SECONDS = 600;
@@ -195,6 +200,22 @@ function intervalError(raw, min, max) {
     const n = finite(raw.trim());
     if (n === null || n < min || n > max) return message;
     return "";
+}
+
+// First X.Y.Z in a string such as "v0.10.0 (2b6848c5cb)" or "0.10.0";
+// null when the string carries no semver.
+function parseSemverVersion(raw) {
+    const match = /(\d+)\.(\d+)\.(\d+)/.exec(textOf(raw));
+    if (!match) return null;
+    return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+// -1 / 0 / 1 comparing two parsed semver triples.
+function compareSemverVersions(a, b) {
+    for (let i = 0; i < 3; i += 1) {
+        if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return 0;
 }
 
 function thresholdError(raw, min, max, unit) {
@@ -543,6 +564,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const changed = ctx.CreateSignal();
     const dialogChanged = ctx.CreateSignal();
     const benchChanged = ctx.CreateSignal();
+    const updateChanged = ctx.CreateSignal();
     const tick = ctx.CreateSignal();
 
     const urlEditor = ctx.CreateEditor(DEFAULT_SERVER_URL);
@@ -571,6 +593,7 @@ module.exports = plugin.defineWindow((ctx) => {
         offlineBackoff: true,
         showModelControls: true,
         showBench: true,
+        showUpdatesButton: true,
         gpuTempThresholdC: DEFAULT_GPU_TEMP_THRESHOLD_C,
         vramThresholdPercent: DEFAULT_VRAM_THRESHOLD_PERCENT,
         kvThresholdPercent: DEFAULT_KV_THRESHOLD_PERCENT,
@@ -607,6 +630,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let featureDraft = null;
     let loadState = null; // { id, action: "load" | "unload" } while a control request is in flight
     let benchState = null; // { active, model, rows, msg, result, previous } while/after a bench run
+    let updateState = null; // { checking, error, release, currentVersion, currentKnown, updateAvailable } from the last update check
     let benchModel = "";
 
     function fmtNumber(value, format) {
@@ -709,6 +733,7 @@ module.exports = plugin.defineWindow((ctx) => {
             offlineBackoff: obj.offlineBackoff !== false,
             showModelControls: obj.showModelControls !== false,
             showBench: obj.showBench !== false,
+            showUpdatesButton: obj.showUpdatesButton !== false,
             gpuTempThresholdC: intervalSetting(
                 obj.gpuTempThresholdC,
                 DEFAULT_GPU_TEMP_THRESHOLD_C,
@@ -752,6 +777,7 @@ module.exports = plugin.defineWindow((ctx) => {
             offlineBackoff: s.offlineBackoff,
             showModelControls: s.showModelControls,
             showBench: s.showBench,
+            showUpdatesButton: s.showUpdatesButton,
         };
     }
 
@@ -873,6 +899,7 @@ module.exports = plugin.defineWindow((ctx) => {
             offlineBackoff: !featureDraft || featureDraft.offlineBackoff !== false,
             showModelControls: !featureDraft || featureDraft.showModelControls !== false,
             showBench: !featureDraft || featureDraft.showBench !== false,
+            showUpdatesButton: !featureDraft || featureDraft.showUpdatesButton !== false,
             gpuTempThresholdC: intervalSetting(
                 gpuTempThresholdRaw,
                 DEFAULT_GPU_TEMP_THRESHOLD_C,
@@ -918,6 +945,7 @@ module.exports = plugin.defineWindow((ctx) => {
             previous.offlineBackoff === next.offlineBackoff &&
             previous.showModelControls === next.showModelControls &&
             previous.showBench === next.showBench &&
+            previous.showUpdatesButton === next.showUpdatesButton &&
             previous.gpuTempThresholdC === next.gpuTempThresholdC &&
             previous.vramThresholdPercent === next.vramThresholdPercent &&
             previous.kvThresholdPercent === next.kvThresholdPercent &&
@@ -1015,8 +1043,8 @@ module.exports = plugin.defineWindow((ctx) => {
         return null;
     }
 
-    async function fetchJson(url, headers) {
-        const request = { url: url, method: "GET", timeout: SERVER_TIMEOUT_SECONDS };
+    async function fetchJson(url, headers, timeoutSeconds) {
+        const request = { url: url, method: "GET", timeout: timeoutSeconds || SERVER_TIMEOUT_SECONDS };
         if (headers) request.headers = headers;
         try {
             const res = await Http.FetchAsync(request);
@@ -2998,6 +3026,19 @@ module.exports = plugin.defineWindow((ctx) => {
                 })
             );
         }
+        if (readSettings().showUpdatesButton && isOnlineHealth()) {
+            tileActions.push(
+                ui.button({
+                    key: "opencode-mission-control-updates",
+                    text: "Check for updates…",
+                    variant: "neutral",
+                    size: "small",
+                    grow: 1,
+                    shrink: true,
+                    onPress: view.Handler(() => openUpdatesDialog()),
+                })
+            );
+        }
         if (tileActions.length > 0) children.push(ui.row({ w: "full", gap: 8 }, tileActions));
         return ui.col(tileProps("opencode-mission-control-router", true, onPress, h.help), children);
     }
@@ -4592,6 +4633,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         featureCheckbox("showModelsButton", "All models button", "Show the “All models…” button on the server tile."),
                         featureCheckbox("showModelControls", "Model load / unload", "Show Load / Unload buttons in the All models dialog (Basalt POST /v1/load and /v1/unload)."),
                         featureCheckbox("showBench", "Benchmark", "Show the Benchmark button on the server tile with Basalt’s four-fixture bench and run history."),
+                        featureCheckbox("showUpdatesButton", "Basalt update check", "Show the “Check for updates…” button on the server tile (online only). It only queries GitHub’s latest release and shows the changelog; installing is done by an agent session."),
                         featureCheckbox("offlineBackoff", "Offline backoff", "Double the probe delay while the server is unreachable (capped at 30s). Off keeps the fixed interval."),
                     ]),
                 ]),
@@ -4712,6 +4754,165 @@ module.exports = plugin.defineWindow((ctx) => {
                 ]),
             ]);
         });
+    }
+
+    // ---- Basalt update check -------------------------------------------------
+    // Read-only: queries GitHub's latest-release endpoint and compares it
+    // with the engine version reported by /health. The plugin never downloads
+    // or installs anything; the dialog hands an agent session a prompt to do
+    // the install, then shows the release notes (changelog).
+    function updateInstallPrompt(release, currentVersion) {
+        return (
+            "Update Basalt from " +
+            (currentVersion !== "" ? currentVersion : "(unknown)") +
+            " to " +
+            release.tag +
+            ".\n\n" +
+            "Release: " +
+            release.htmlUrl +
+            "\n\n" +
+            "1. Follow the upstream installation guide at https://basaltllm.com and the release notes below. Back up the current Basalt installation and its config first.\n" +
+            "2. Download and install the " +
+            release.tag +
+            " release archive for this machine, then restart the Basalt server.\n" +
+            "3. Verify the server reports " +
+            release.tag +
+            " and that a model still loads. Report anything that failed; do not stop the running server until the new build is ready."
+        );
+    }
+
+    async function checkForBasaltUpdate() {
+        if (disposed || (updateState && updateState.checking)) return;
+        if (!isOnlineHealth()) {
+            Toast.Error("Mission Control", "Basalt is not online, so update checks are unavailable.");
+            return;
+        }
+        updateState = { checking: true, error: "", release: null, currentVersion: "", currentKnown: false, updateAvailable: false };
+        updateChanged.Fire();
+        const res = await fetchJson(BASALT_RELEASES_URL, { Accept: "application/vnd.github+json" }, UPDATE_CHECK_TIMEOUT_SECONDS);
+        if (disposed) return;
+        const currentVersion = textOf(health && health.engineVersion);
+        const currentParsed = parseSemverVersion(currentVersion);
+        if (!res || !res.ok) {
+            updateState = {
+                checking: false,
+                error: "Could not reach GitHub (" + (res && res.status ? "HTTP " + res.status : "no response") + "). Check your internet connection and try again.",
+                release: null,
+                currentVersion: currentVersion,
+                currentKnown: currentParsed !== null,
+                updateAvailable: false,
+            };
+            updateChanged.Fire();
+            return;
+        }
+        const data = parseJsonBody(res);
+        const tag = isRecord(data) ? textOf(data.tag_name) : "";
+        if (tag === "") {
+            updateState = {
+                checking: false,
+                error: "GitHub returned no release tag. Try again later.",
+                release: null,
+                currentVersion: currentVersion,
+                currentKnown: currentParsed !== null,
+                updateAvailable: false,
+            };
+            updateChanged.Fire();
+            return;
+        }
+        const latestParsed = parseSemverVersion(tag);
+        updateState = {
+            checking: false,
+            error: "",
+            release: {
+                tag: tag,
+                name: textOf(data.name),
+                body: textOf(data.body),
+                htmlUrl: textOf(data.html_url),
+                publishedAt: textOf(data.published_at),
+            },
+            currentVersion: currentVersion,
+            currentKnown: currentParsed !== null,
+            updateAvailable: !!(latestParsed && currentParsed && compareSemverVersions(latestParsed, currentParsed) > 0),
+        };
+        updateChanged.Fire();
+    }
+
+    function openUpdatesDialog() {
+        if (disposed) return;
+        if (!isOnlineHealth()) {
+            Toast.Error("Mission Control", "Basalt is not online, so update checks are unavailable.");
+            return;
+        }
+        try {
+            Dialog.Open(UPDATES_DIALOG_ID);
+        } catch (err) {
+            Toast.Error("Mission Control", messageOf(err));
+        }
+        checkForBasaltUpdate();
+    }
+
+    function renderUpdatesDialog(view) {
+        return view.Memo(
+            "opencode-mission-control-updates",
+            String(updateChanged.Version()) + "|" + (isRecord(health) && typeof health.key === "string" ? health.key : ""),
+            () => {
+                const state = updateState || {};
+                const checking = !!state.checking;
+                const release = state.release || null;
+                const body = [];
+                if (checking) {
+                    body.push(ui.text("Checking GitHub for the latest Basalt release…", { key: "opencode-mission-control-updates-checking", size: 12.5, color: "text-muted", wrap: true }));
+                } else if (state.error) {
+                    body.push(ui.text(state.error, { key: "opencode-mission-control-updates-error", size: 12.5, color: "status-danger", wrap: true }));
+                } else if (!release) {
+                    body.push(ui.text("No update check has run yet.", { key: "opencode-mission-control-updates-idle", size: 12.5, color: "text-muted", wrap: true }));
+                } else {
+                    const statusText = !state.currentKnown
+                        ? "Current engine version unknown — latest release is " + release.tag + "."
+                        : state.updateAvailable
+                          ? "Update available: " + state.currentVersion + " → " + release.tag + "."
+                          : "Up to date: " + state.currentVersion + " is the latest release (" + release.tag + ").";
+                    body.push(ui.text(statusText, { key: "opencode-mission-control-updates-status", size: 12.5, weight: "semibold", color: state.updateAvailable ? "status-warning" : "text-strong", wrap: true }));
+                    const meta = [];
+                    if (release.name !== "" && release.name !== release.tag) meta.push(release.name);
+                    if (release.publishedAt !== "") meta.push("Published " + release.publishedAt.slice(0, 10));
+                    if (release.htmlUrl !== "") meta.push(release.htmlUrl);
+                    if (meta.length > 0) body.push(ui.text(meta.join(" · "), { key: "opencode-mission-control-updates-meta", size: 11.5, color: "text-muted", wrap: true }));
+                    body.push(ui.text("CHANGELOG", FIELD_LABEL));
+                    const changelog = release.body !== "" ? release.body : "No release notes provided for this release.";
+                    const shown = changelog.length > 12000 ? changelog.slice(0, 12000) + "\n… (truncated — see the release page above)" : changelog;
+                    body.push(ui.text(shown, { key: "opencode-mission-control-updates-changelog", size: 12.5, color: "text-strong", wrap: true }));
+                    if (state.updateAvailable) {
+                        body.push(ui.text("INSTALL PROMPT (paste into an agent session)", FIELD_LABEL));
+                        body.push(ui.text(updateInstallPrompt(release, state.currentVersion), { key: "opencode-mission-control-updates-prompt", size: 12, color: "text-muted", wrap: true }));
+                    }
+                }
+                return ui.col(DIALOG_ROOT, [
+                    ui.dialogHeader({
+                        title: "Basalt updates",
+                        description: "Read-only check against GitHub releases; installing is left to an agent session.",
+                    }),
+                    ui.box(DIALOG_DIVIDER),
+                    ui.col(DIALOG_BODY, body),
+                    ui.row(DIALOG_FOOTER, [
+                        ui.spacer(),
+                        ui.button({
+                            key: "opencode-mission-control-updates-close",
+                            text: "Close",
+                            variant: "neutral",
+                            onPress: view.Handler(() => Dialog.Close()),
+                        }),
+                        ui.button({
+                            key: "opencode-mission-control-updates-check",
+                            text: checking ? "Checking…" : "Check again",
+                            variant: "contrast",
+                            disabled: checking,
+                            onPress: view.Handler(() => checkForBasaltUpdate()),
+                        }),
+                    ]),
+                ]);
+            }
+        );
     }
 
     function openBenchDialog() {
@@ -5111,6 +5312,13 @@ module.exports = plugin.defineWindow((ctx) => {
         title: "Stats",
         size: "x-large",
         render: (view) => renderStatsDialog(view),
+    });
+
+    ctx.AddDialog({
+        id: UPDATES_DIALOG_ID,
+        title: "Basalt updates",
+        size: "normal",
+        render: (view) => renderUpdatesDialog(view),
     });
 
     ctx.AddSetting({
