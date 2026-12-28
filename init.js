@@ -50,6 +50,9 @@ const MIN_POLL_BACKGROUND_INTERVAL_SECONDS = 5;
 const MAX_POLL_BACKGROUND_INTERVAL_SECONDS = 300;
 const TICK_ACTIVE_SECONDS = 30;
 const TICK_IDLE_SECONDS = 60;
+// While the Stats dialog is open it refetches on this faster cadence than
+// the 30 s dashboard tick (which stays slow to avoid tile flicker).
+const STATS_REFRESH_SECONDS = 5;
 const PICKER_SETTLE_SECONDS = 0.15;
 const SERVER_TIMEOUT_SECONDS = 2;
 const SERVER_DEADLINE_SECONDS = 4.5;
@@ -565,6 +568,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const dialogChanged = ctx.CreateSignal();
     const benchChanged = ctx.CreateSignal();
     const updateChanged = ctx.CreateSignal();
+    const statsChanged = ctx.CreateSignal();
     const tick = ctx.CreateSignal();
 
     const urlEditor = ctx.CreateEditor(DEFAULT_SERVER_URL);
@@ -612,6 +616,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let healthDeadline = null;
     let healthTimer = null;
     let tickTimer = null;
+    let statsRefreshTimer = null;
     let pickerTimer = null;
     let lastCheckedAt = 0;
     // Last good dashboard resource payloads. While a refetch is in flight
@@ -5043,10 +5048,31 @@ module.exports = plugin.defineWindow((ctx) => {
         );
     }
 
+    // Fast refresh only while the Stats dialog is open: each fire bumps the
+    // version passed to Server.Resource, so the host refetches. Stops itself
+    // once the dialog is closed.
+    function startStatsRefresh() {
+        if (disposed || statsRefreshTimer) return;
+        statsRefreshTimer = task.delay(STATS_REFRESH_SECONDS, () => {
+            statsRefreshTimer = null;
+            if (disposed) return;
+            let open = false;
+            try {
+                open = Dialog.IsOpen(STATS_DIALOG_ID);
+            } catch (err) {
+                open = false;
+            }
+            if (!open) return;
+            statsChanged.Fire();
+            startStatsRefresh();
+        });
+    }
+
     function openStatsDialog() {
         if (disposed) return;
         try {
             Dialog.Open(STATS_DIALOG_ID);
+            startStatsRefresh();
         } catch (err) {
             Toast.Error("Mission Control", messageOf(err));
         }
@@ -5055,7 +5081,7 @@ module.exports = plugin.defineWindow((ctx) => {
     function renderStatsDialog(view) {
         return view.Memo(
             "opencode-mission-control-stats",
-            String(tick.Version()) + "|" + themeId() + "|" + localeId() + "|" + dashboardServerKey,
+            String(tick.Version()) + "|" + String(statsChanged.Version()) + "|" + themeId() + "|" + localeId() + "|" + dashboardServerKey,
             () => {
                 let offsetSeconds = 0;
                 try {
@@ -5068,7 +5094,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 const localDate = new Date(now + offsetSeconds * 1000);
                 const year = localDate.getUTCFullYear();
                 const todayNum = localDayNumber(now, offsetSeconds);
-                const statsRes = safeResource(STATS_PATH, String(tick.Version()), dashboardServerKey);
+                const statsRes = safeResource(STATS_PATH, String(tick.Version()) + ":" + String(statsChanged.Version()), dashboardServerKey);
                 // Same last-good rule as the dashboard: keep showing the
                 // cached payload while a refetch is in flight, but never
                 // mask an errored resource with stale data.
