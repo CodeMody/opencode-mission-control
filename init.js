@@ -3009,6 +3009,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     size: "small",
                     grow: 1,
                     shrink: true,
+                    minW: 0,
                     onPress: view.Handler(() => openModelsDialog()),
                 })
             );
@@ -3022,6 +3023,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     size: "small",
                     grow: 1,
                     shrink: true,
+                    minW: 0,
                     onPress: view.Handler(() => openBenchDialog()),
                 })
             );
@@ -3030,16 +3032,19 @@ module.exports = plugin.defineWindow((ctx) => {
             tileActions.push(
                 ui.button({
                     key: "opencode-mission-control-updates",
-                    text: "Check for updates…",
+                    text: "Updates…",
                     variant: "neutral",
                     size: "small",
                     grow: 1,
                     shrink: true,
+                    minW: 0,
                     onPress: view.Handler(() => openUpdatesDialog()),
                 })
             );
         }
-        if (tileActions.length > 0) children.push(ui.row({ w: "full", gap: 8 }, tileActions));
+        // wrap: with three actions the row must wrap to a second line instead
+        // of overflowing the tile (the third button used to overlap the rest).
+        if (tileActions.length > 0) children.push(ui.row({ w: "full", gap: 8, wrap: true }, tileActions));
         return ui.col(tileProps("opencode-mission-control-router", true, onPress, h.help), children);
     }
 
@@ -4633,7 +4638,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         featureCheckbox("showModelsButton", "All models button", "Show the “All models…” button on the server tile."),
                         featureCheckbox("showModelControls", "Model load / unload", "Show Load / Unload buttons in the All models dialog (Basalt POST /v1/load and /v1/unload)."),
                         featureCheckbox("showBench", "Benchmark", "Show the Benchmark button on the server tile with Basalt’s four-fixture bench and run history."),
-                        featureCheckbox("showUpdatesButton", "Basalt update check", "Show the “Check for updates…” button on the server tile (online only). It only queries GitHub’s latest release and shows the changelog; installing is done by an agent session."),
+                        featureCheckbox("showUpdatesButton", "Basalt update check", "Show the “Updates…” button on the server tile (online only). It only queries GitHub’s latest release and shows the changelog; installing is done by an agent session."),
                         featureCheckbox("offlineBackoff", "Offline backoff", "Double the probe delay while the server is unreachable (capped at 30s). Off keeps the fixed interval."),
                     ]),
                 ]),
