@@ -3007,9 +3007,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     text: "All models…",
                     variant: "neutral",
                     size: "small",
-                    grow: 1,
-                    shrink: true,
-                    minW: 0,
+                    w: "full",
                     onPress: view.Handler(() => openModelsDialog()),
                 })
             );
@@ -3021,9 +3019,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     text: "Benchmark…",
                     variant: "neutral",
                     size: "small",
-                    grow: 1,
-                    shrink: true,
-                    minW: 0,
+                    w: "full",
                     onPress: view.Handler(() => openBenchDialog()),
                 })
             );
@@ -3035,16 +3031,14 @@ module.exports = plugin.defineWindow((ctx) => {
                     text: "Updates…",
                     variant: "neutral",
                     size: "small",
-                    grow: 1,
-                    shrink: true,
-                    minW: 0,
+                    w: "full",
                     onPress: view.Handler(() => openUpdatesDialog()),
                 })
             );
         }
-        // wrap: with three actions the row must wrap to a second line instead
-        // of overflowing the tile (the third button used to overlap the rest).
-        if (tileActions.length > 0) children.push(ui.row({ w: "full", gap: 8, wrap: true }, tileActions));
+        // Stacked vertically: a horizontal row let the buttons paint over
+        // each other (grow/wrap/minW are not honoured for buttons here).
+        if (tileActions.length > 0) children.push(ui.col({ w: "full", gap: 6 }, tileActions));
         return ui.col(tileProps("opencode-mission-control-router", true, onPress, h.help), children);
     }
 
