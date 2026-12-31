@@ -14,6 +14,13 @@ const MODEL_LIST_MAX = 64;
 const OFFLINE_BACKOFF_MAX_SECONDS = 30;
 const PERF_HISTORY_MAX = 20;
 const STATS_PATH = "/api/experimental/session/stats?tools=none";
+// Task-bar fetch only needs the recent tail (todos, running subagents, active
+// tools, last text) plus the FIRST message (the subagent instruction list that
+// drives the "Step X of Y" checklist). Fetching the full history of a big
+// orchestrator session tree (tens of MB of tool-output parts) blows the desktop
+// plugin host's 64 MB execution memory limit and the panel gets killed mid-render.
+// So bound the tail and fetch the head separately; both stay tiny.
+const TASK_MESSAGE_TAIL_LIMIT = 10;
 const DEFAULT_POLL_INTERVAL_SECONDS = 2;
 const DEFAULT_POLL_BACKGROUND_INTERVAL_SECONDS = 15;
 const MIN_POLL_INTERVAL_SECONDS = 1;
@@ -2760,6 +2767,15 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
+    // Pull a message list out of a RequestAsync result, tolerating both the bare
+    // array and the { data: [...] } envelope.
+    function extractMessageList(res) {
+        if (!res || !res.ok) return null;
+        if (Array.isArray(res.json)) return res.json;
+        if (res.json && Array.isArray(res.json.data)) return res.json.data;
+        return null;
+    }
+
     function sessionTodos(sessionId) {
         if (!sessionId || typeof Server.RequestAsync !== "function") return { todos: [], subagents: [], activeTools: [], steps: [], planned: [], lastText: "" };
         const entry = sessionTodosCache.get(sessionId);
@@ -2767,10 +2783,21 @@ module.exports = plugin.defineWindow((ctx) => {
             sessionTodosPending.add(sessionId);
             task.spawn(async () => {
                 try {
-                    const res = await Server.RequestAsync("GET", "/api/session/" + Server.EncodeUri(sessionId) + "/message");
-                    const list = res && res.ok
-                        ? (Array.isArray(res.json) ? res.json : (Array.isArray(res.json && res.json.data) ? res.json.data : null))
-                        : null;
+                    // Bounded tail + first message only. A full-history fetch of a
+                    // large orchestrator tree exceeds the plugin host memory limit.
+                    const base = "/api/session/" + Server.EncodeUri(sessionId) + "/message";
+                    const tailRes = await Server.RequestAsync("GET", base + "?limit=" + TASK_MESSAGE_TAIL_LIMIT);
+                    const headRes = await Server.RequestAsync("GET", base + "?limit=1&order=asc");
+                    let list = extractMessageList(tailRes);
+                    const head = extractMessageList(headRes);
+                    if (list && Array.isArray(head) && head.length > 0) {
+                        const seen = new Set();
+                        for (const m of list) { if (isRecord(m) && typeof m.id === "string") seen.add(m.id); }
+                        const prepend = head.filter((m) => !(isRecord(m) && typeof m.id === "string" && seen.has(m.id)));
+                        if (prepend.length > 0) list = prepend.concat(list);
+                    } else if (!list) {
+                        list = head;
+                    }
                     if (list) {
                         const parsed = parseSessionTasks(list);
                         const previous = sessionTodosCache.get(sessionId);
