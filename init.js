@@ -2776,27 +2776,38 @@ module.exports = plugin.defineWindow((ctx) => {
         return null;
     }
 
-    function sessionTodos(sessionId) {
+    function sessionTodos(sessionId, bounded) {
         if (!sessionId || typeof Server.RequestAsync !== "function") return { todos: [], subagents: [], activeTools: [], steps: [], planned: [], lastText: "" };
         const entry = sessionTodosCache.get(sessionId);
         if ((!entry || Date.now() - entry.fetchedAt > 4000) && !sessionTodosPending.has(sessionId)) {
             sessionTodosPending.add(sessionId);
             task.spawn(async () => {
                 try {
-                    // Bounded tail + first message only. A full-history fetch of a
-                    // large orchestrator tree exceeds the plugin host memory limit.
                     const base = "/api/session/" + Server.EncodeUri(sessionId) + "/message";
-                    const tailRes = await Server.RequestAsync("GET", base + "?limit=" + TASK_MESSAGE_TAIL_LIMIT);
-                    const headRes = await Server.RequestAsync("GET", base + "?limit=1&order=asc");
-                    let list = extractMessageList(tailRes);
-                    const head = extractMessageList(headRes);
-                    if (list && Array.isArray(head) && head.length > 0) {
-                        const seen = new Set();
-                        for (const m of list) { if (isRecord(m) && typeof m.id === "string") seen.add(m.id); }
-                        const prepend = head.filter((m) => !(isRecord(m) && typeof m.id === "string" && seen.has(m.id)));
-                        if (prepend.length > 0) list = prepend.concat(list);
-                    } else if (!list) {
-                        list = head;
+                    let list;
+                    if (bounded) {
+                        // Subagent child: bounded tail + first message only. A
+                        // full-history fetch of a large child (tens of MB of
+                        // tool-output parts) exceeds the plugin host memory limit.
+                        const tailRes = await Server.RequestAsync("GET", base + "?limit=" + TASK_MESSAGE_TAIL_LIMIT);
+                        const headRes = await Server.RequestAsync("GET", base + "?limit=1&order=asc");
+                        list = extractMessageList(tailRes);
+                        const head = extractMessageList(headRes);
+                        if (list && Array.isArray(head) && head.length > 0) {
+                            const seen = new Set();
+                            for (const m of list) { if (isRecord(m) && typeof m.id === "string") seen.add(m.id); }
+                            const prepend = head.filter((m) => !(isRecord(m) && typeof m.id === "string" && seen.has(m.id)));
+                            if (prepend.length > 0) list = prepend.concat(list);
+                        } else if (!list) {
+                            list = head;
+                        }
+                    } else {
+                        // Main/routed session: full history. Its todo checklist can
+                        // come from a todowrite far back in the transcript, and this
+                        // is the session the user is watching — typically far smaller
+                        // than the subagent children it spawned.
+                        const res = await Server.RequestAsync("GET", base);
+                        list = extractMessageList(res);
                     }
                     if (list) {
                         const parsed = parseSessionTasks(list);
@@ -2946,7 +2957,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (Array.isArray(all)) {
                 for (const child of all) {
                     if (child && child.parentId === sessionId && typeof child.id === "string" && child.id !== "") {
-                        sessionTodos(child.id);
+                        sessionTodos(child.id, true);
                     }
                 }
             }
@@ -3245,7 +3256,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 rows.push(ui.text(sub.model + (sub.variant ? ' · ' + sub.variant : ''), { key: 'opencode-mission-control-sub-model-' + subKey, size: 10, color: 'text-faint', truncate: true }));
             }
             if (typeof sub.sessionId !== 'string' || sub.sessionId === '') return ui.col({ w: 'full', gap: 4, key: 'opencode-mission-control-subagent-row-' + subKey }, rows);
-            const childData = sessionTodos(sub.sessionId);
+            const childData = sessionTodos(sub.sessionId, true);
             const planned = childData.todos.length > 0 ? childData.todos : (childData.planned || []);
             const steps = childData.steps || [];
             if (!detailed) {
